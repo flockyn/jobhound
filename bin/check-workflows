@@ -529,6 +529,50 @@ if [[ -f $dir/process-jobs.json ]]; then
     fail "$dir/process-jobs.json" "Claim unscored jobs does not read the profile setting"
 fi
 
+# ---------------------------------------------------------------- the AI provider
+# Scoring and preparing go to Claude, or to any OpenAI-compatible API, by AI_PROVIDER: an "AI provider" switch sends
+# each to the node for that API, the models come from AI_SCORE_MODEL and AI_PREPARE_MODEL, and both ways end where one
+# did before.
+while IFS= read -r line; do
+  [[ -z $line ]] || fail "$dir" "$line"
+done < <(run_node "$dir/process-jobs.json" <<'EOF2' 2>&1
+const fs = require('fs');
+const path = require('path');
+const dir = path.dirname(process.argv[2]);
+const problems = [];
+const want = (ok, what) => { if (!ok) problems.push(what); };
+const load = (name) => JSON.parse(fs.readFileSync(path.join(dir, `${name}.json`), 'utf8'));
+const out = (wf, name, i) => (((wf.connections[name] || {}).main || [])[i] || []).map((e) => e.node);
+const route = (wf, name, provider) => {
+  const sw = wf.nodes.find((n) => n.name === 'AI provider');
+  if (!sw) return null;
+  const i = new Function('$env', `return (${sw.parameters.output.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '')});`)({ AI_PROVIDER: provider });
+  return out(wf, 'AI provider', i)[0];
+};
+const scoring = load('process-jobs');
+want(out(scoring, 'Claim unscored jobs', 0).join() === 'AI provider', 'process-jobs: Claim unscored jobs does not go to an AI provider switch');
+for (const [provider, model] of [['anthropic', 'lmChatAnthropic'], ['openai-compatible', 'lmChatOpenAi']]) {
+  const chain = route(scoring, 'AI provider', provider);
+  const lm = scoring.nodes.find((n) => n.type.endsWith(model) && ((scoring.connections[n.name] || {}).ai_languageModel || []).flat().some((e) => e.node === chain));
+  want(!!chain && !!lm, `process-jobs: ${provider} goes to no Score chain with a ${model} model`);
+  if (lm) want(lm.parameters.model.value === '={{ $env.AI_SCORE_MODEL }}', `process-jobs: the ${provider} model is not AI_SCORE_MODEL`);
+  if (chain) want(out(scoring, chain, 0).join() === 'Save score' && out(scoring, chain, 1).join() === 'Report failed scoring', `process-jobs: ${chain} does not end in Save score and Report failed scoring`);
+}
+for (const name of ['digest', 'approvals']) {
+  const wf = load(name);
+  const prepare = wf.nodes.find((n) => n.name === 'Prepare jobs');
+  want(/provider: \$env\.AI_PROVIDER, model: \$env\.AI_PREPARE_MODEL/.test(prepare.parameters.jsCode), `${name}: Prepare jobs does not build the call for AI_PROVIDER and AI_PREPARE_MODEL`);
+  want(out(wf, 'Prepare jobs', 0).join() === 'AI provider', `${name}: Prepare jobs does not go to an AI provider switch`);
+  for (const [provider, url, cred] of [['anthropic', /^https:\/\/api\.anthropic\.com\/v1\/messages$/, 'anthropicApi'], ['openai-compatible', /AI_BASE_URL.*\/chat\/completions$/, 'openAiApi']]) {
+    const call = wf.nodes.find((n) => n.name === route(wf, 'AI provider', provider));
+    want(!!call && url.test(call.parameters.url) && call.parameters.nodeCredentialType === cred, `${name}: ${provider} goes to no call of ${url} with ${cred}`);
+    if (call) want(out(wf, call.name, 0).join() === 'Read prepared', `${name}: ${call.name} does not go to Read prepared`);
+  }
+}
+for (const p of problems) console.log(p);
+EOF2
+)
+
 if ((failures)); then
   echo "$failures failed"
   exit 1

@@ -83,6 +83,29 @@ test('template: Subject line, placeholders filled', () => {
   assert.strictEqual(L.fillTemplate(noSubject, {}, '').problem, 'template draft has no Subject line');
 });
 
+test('prepare, OpenAI-compatible: request, answers, errors', () => {
+  const ok = { cover: 'Hi', answers: [{ question: 'Years of Figma?', answer: '4' }], uncovered: [] };
+  const job = { title: 'T', company: 'C', route: 'form', route_target: 'https://f', description: 'D' };
+  const r = L.prepareRequest(job, 'SHEET', 'PROMPT', '2026-11-18 (Wednesday)', { provider: 'openai-compatible', model: 'gpt-x' });
+  assert.strictEqual(r.model, 'gpt-x');
+  assert.deepStrictEqual(r.messages.map((m) => m.role), ['system', 'user']);
+  assert.strictEqual(r.messages[0].content, 'PROMPT');
+  assert.match(r.messages[1].content, /^Today: 2026-11-18 \(Wednesday\)\n\n<answer_sheet>\nSHEET\n<\/answer_sheet>/);
+  assert.strictEqual(r.response_format.type, 'json_schema');
+  assert.strictEqual(r.response_format.json_schema.strict, true);
+  assert.strictEqual(r.system, undefined);
+  const res = (content, extra = {}) => ({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content }, ...extra }] });
+  assert.deepStrictEqual(L.readPrepared(res(JSON.stringify(ok))), { prepared: ok });
+  // A model that wraps its JSON in a code fence or a sentence still counts.
+  assert.deepStrictEqual(L.readPrepared(res('```json\n' + JSON.stringify(ok) + '\n```')), { prepared: ok });
+  assert.strictEqual(L.readPrepared(res('nope')).failed, 'prepare answered no JSON');
+  assert.strictEqual(L.readPrepared(res(null, { message: { refusal: 'no' } })).failed, 'prepare refused by the model');
+  assert.strictEqual(L.readPrepared(res(JSON.stringify(ok), { finish_reason: 'length' })).failed, 'prepare cut off at the token limit');
+  assert.match(L.readPrepared({ error: { message: 'Invalid API key' } }).failed, /^prepare failed: Invalid API key/);
+  // Anthropic stays the default, with the model given.
+  assert.strictEqual(L.prepareRequest(job, 'S', 'P', 'd', { model: 'claude-x' }).model, 'claude-x');
+});
+
 test('to-fill: one message per Apply, answers as code, split past 4096 with whole lines', () => {
   const p = { cover: 'Cover & more', answers: [{ question: 'Rate?', answer: '<50 USD/h>' }], uncovered: [] };
   const one = L.fillMessages('3', [{ job_id: 9, n: 4, title: 'B', company: 'C', route_target: 'https://f.test/4', prepared: p }, { job_id: 8, n: 2, title: 'A', company: 'C', route_target: 'https://f.test/2', prepared: p }]);
