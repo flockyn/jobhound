@@ -27,6 +27,9 @@ credentials='{"jobsDb0000000001": "jobs-db", "anthropic0000001": "anthropic", "t
 # tokens, private keys.
 secrets='sk-ant-|[0-9]{8,10}:[A-Za-z0-9_-]{35}|GOCSPX-|ya29\.|1//0[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY'
 
+declare -A seen_ids=()
+# The contract's ids are taken, whichever file comes first.
+for n in "${!ids[@]}"; do seen_ids[${ids[$n]}]=$n; done
 shopt -s nullglob
 for file in "$dir"/*.json; do
   base=$(basename "$file" .json)
@@ -36,11 +39,17 @@ for file in "$dir"/*.json; do
   fi
   name=$(jq -r '.name // ""' "$file")
   id=$(jq -r '.id // ""' "$file")
-  if [[ -z ${ids[$base]:-} ]]; then
-    fail "$file" "not a workflow of the contract (${!ids[*]})"
+  # A collector of your own, collect-<source>, takes any id of its own: 16 letters and digits, as n8n's are.
+  if [[ -z ${ids[$base]:-} && $base =~ ^collect-[a-z0-9-]+$ ]]; then
+    [[ $id =~ ^[A-Za-z0-9]{16}$ ]] || fail "$file" "id \"$id\", want 16 letters and digits"
+    [[ -z ${seen_ids[$id]:-} ]] || fail "$file" "id \"$id\" is ${seen_ids[$id]}'s too"
+  elif [[ -z ${ids[$base]:-} ]]; then
+    fail "$file" "not a workflow of the contract (${!ids[*]}), nor a collect-<source>"
     continue
+  else
+    [[ $id == "${ids[$base]}" ]] || fail "$file" "id \"$id\", want \"${ids[$base]}\""
   fi
-  [[ $id == "${ids[$base]}" ]] || fail "$file" "id \"$id\", want \"${ids[$base]}\""
+  seen_ids[$id]=$base
   [[ $name == "$base" ]] || fail "$file" "name \"$name\", want \"$base\""
 
   error=$(jq -r '.settings.errorWorkflow // ""' "$file")
