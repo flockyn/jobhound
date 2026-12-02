@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in JobHound doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please search the existing issues first.
+        **Never paste your `.env`, API keys, bot token, answer sheet or CV.** Remove them from logs before you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: Which workflow?
+      options:
+        - A collector (collect-*)
+        - process-jobs (scoring)
+        - digest (batches)
+        - approvals (taps, prepare, sending)
+        - telegram
+        - errors
+        - bin/setup or bin/load
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error and logs
+      description: The failed node's error from n8n's execution log, or `docker compose logs n8n`, without secrets.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: JobHound version
+      description: The output of `cat VERSION`, or of `git rev-parse --short HEAD` if you run main.
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: ai
+    attributes:
+      label: AI provider and models
+      placeholder: anthropic, default models / openai-compatible, OpenRouter, gpt-5-mini and gpt-5
+  - type: textarea
+    id: environment
+    attributes:
+      label: Anything else about your setup
+      description: Your OS, Docker version, reverse proxy or tunnel, or the board and settings involved.

@@ -1,0 +1,39 @@
+name: Job board request
+description: Suggest a job board for JobHound to collect from.
+labels: [collector]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        JobHound only collects from boards that allow automated access through an API or a feed, and never scrapes
+        sites whose terms forbid it.
+  - type: input
+    id: board
+    attributes:
+      label: Job board
+      placeholder: https://example-jobs.com
+    validations:
+      required: true
+  - type: input
+    id: access
+    attributes:
+      label: API or feed
+      description: A link to its API documentation or RSS/JSON feed.
+    validations:
+      required: true
+  - type: input
+    id: terms
+    attributes:
+      label: Terms of use
+      description: A link to the terms that allow access through that API or feed.
+  - type: textarea
+    id: fields
+    attributes:
+      label: Fields and filters
+      description: The kinds of jobs it lists, and how it can be filtered (categories, search, location).
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to build this collector (see CONTRIBUTING.md, "Adding a collector").
