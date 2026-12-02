@@ -44,7 +44,10 @@ done
 
 # The settings follow .env on every run.
 settings=(threshold "${THRESHOLD:-70}" chat_id "$TELEGRAM_CHAT_ID" timezone "${TIMEZONE:-UTC}"
-  himalayas_terms "${HIMALAYAS_TERMS:-}")
+  sources "${SOURCES:-himalayas,remotive,wwr,hn}" himalayas_terms "${HIMALAYAS_TERMS:-}"
+  remotive_categories "${REMOTIVE_CATEGORIES:-software-dev}" wwr_categories "${WWR_CATEGORIES:-back-end-programming,full-stack-programming}"
+  country "${COUNTRY:-}" country_code "${COUNTRY_CODE:-}" utc_offset "${UTC_OFFSET:-}"
+  location_pattern "${LOCATION_PATTERN:-worldwide|anywhere|global}")
 args=() values=()
 for ((i = 0; i < ${#settings[@]}; i += 2)); do
   args+=(-v "k$i=${settings[i]}" -v "v$i=${settings[i + 1]}")

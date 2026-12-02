@@ -38,26 +38,47 @@
     },
     {
       "parameters": {
-        "jsCode": "// Both feeds, one item per job.\n// GET with a 30 s timeout, up to 3 tries a minute apart.\nconst get = async (url) => {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await this.helpers.httpRequest({ url, timeout: 30000 });\n    } catch (error) {\n      if (attempt === 3) throw new Error(`GET ${url} failed 3 times: ${error.message}`);\n      await new Promise((resolve) => setTimeout(resolve, 60000));\n    }\n  }\n};\nconst feeds = [\n  'https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss',\n  'https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss',\n];\nconst tag = (xml, name) => {\n  const m = xml.match(new RegExp(`<${name}>([\\\\s\\\\S]*?)</${name}>`));\n  return m ? m[1].replace(/^<!\\[CDATA\\[|\\]\\]>$/g, '').trim() : null;\n};\nconst items = [];\nfor (const feed of feeds) {\n  const xml = String(await get(feed));\n  for (const [, item] of xml.matchAll(/<item>([\\s\\S]*?)<\\/item>/g)) {\n    items.push({\n      feed,\n      ...Object.fromEntries(['title', 'link', 'guid', 'region', 'country', 'pubDate', 'expires_at', 'description'].map((n) => [n, tag(item, n)])),\n    });\n  }\n}\nreturn items.map((json) => ({ json }));"
+        "operation": "executeQuery",
+        "query": "SELECT jsonb_object_agg(key, value) AS settings FROM jobs.settings;",
+        "options": {}
       },
-      "name": "Fetch both feeds",
+      "id": "74529682-f638-fc64-88f5-b26c57cbb28d",
+      "name": "Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        220,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// One RSS feed per category (setting wwr_categories, the slug in weworkremotely.com/categories/remote-<slug>-jobs),\n// one item per job.\n// The owner's settings (jobs.settings, see README): what to fetch and where a job must be open to.\nconst settings = $('Settings').first().json.settings || {};\nconst csv = (key, fallback) => String(settings[key] ?? fallback).split(',').map((t) => t.trim()).filter(Boolean);\nif (!csv('sources', 'hn,himalayas,remotive,wwr').includes('wwr')) return [];\n// GET with a 30 s timeout, up to 3 tries a minute apart.\nconst get = async (url) => {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await this.helpers.httpRequest({ url, timeout: 30000 });\n    } catch (error) {\n      if (attempt === 3) throw new Error(`GET ${url} failed 3 times: ${error.message}`);\n      await new Promise((resolve) => setTimeout(resolve, 60000));\n    }\n  }\n};\nconst feeds = csv('wwr_categories', 'back-end-programming,full-stack-programming')\n  .map((slug) => `https://weworkremotely.com/categories/remote-${slug}-jobs.rss`);\nconst tag = (xml, name) => {\n  const m = xml.match(new RegExp(`<${name}>([\\\\s\\\\S]*?)</${name}>`));\n  return m ? m[1].replace(/^<!\\[CDATA\\[|\\]\\]>$/g, '').trim() : null;\n};\nconst items = [];\nfor (const feed of feeds) {\n  const xml = String(await get(feed));\n  for (const [, item] of xml.matchAll(/<item>([\\s\\S]*?)<\\/item>/g)) {\n    items.push({\n      feed,\n      ...Object.fromEntries(['title', 'link', 'guid', 'region', 'country', 'pubDate', 'expires_at', 'description'].map((n) => [n, tag(item, n)])),\n    });\n  }\n}\nreturn items.map((json) => ({ json }));"
+      },
+      "name": "Fetch feeds",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        220,
+        440,
         300
       ],
       "id": "fetch-both-feeds"
     },
     {
       "parameters": {
-        "jsCode": "// Passes when the region allows anywhere.\nconst decode = (s) => s\n  .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))\n  .replace(/&#(\\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))\n  .replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&nbsp;/g, ' ')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\n// HTML to plain text: block ends become line breaks, tags go, entities are decoded.\nconst toText = (html) => decode(String(html || '')\n  .replace(/<(br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr)\\b[^>]*>/gi, '\\n')\n  .replace(/<p\\b[^>]*>/gi, '\\n')\n  .replace(/<li\\b[^>]*>/gi, '- ')\n  .replace(/<[^>]+>/g, ''))\n  .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nconst firstEmail = (text) => (String(text).match(/[\\w.+-]+@[\\w-]+(\\.[\\w-]+)*\\.[a-z]{2,}/i) || [null])[0];\nconst week = Date.now() - 7 * 24 * 3600 * 1000;\nconst allowed = /\\b(worldwide|anywhere|global)\\b/i;\nconst seen = new Set();\nconst rows = [];\nfor (const { json: j } of $input.all()) {\n  const sourceUrl = j.link || j.guid;\n  if (!sourceUrl || seen.has(sourceUrl)) continue;\n  seen.add(sourceUrl);\n  const posted = Date.parse(j.pubDate);\n  if (!(posted >= week)) continue;\n  if (j.expires_at && Date.parse(j.expires_at) < Date.now()) continue;\n  if (!allowed.test(j.region || '')) continue;\n  const html = decode(j.description || '');\n  const toApply = html.match(/To apply:[\\s\\S]*?href=\"([^\"]+)\"/i);\n  const description = toText(html);\n  const fullTitle = decode(j.title || '');\n  const split = fullTitle.indexOf(': ');\n  rows.push({\n    source: 'wwr',\n    source_url: sourceUrl,\n    title: split > 0 ? fullTitle.slice(split + 2) : fullTitle,\n    company: split > 0 ? fullTitle.slice(0, split) : 'Unknown',\n    apply_url: toApply ? toApply[1] : sourceUrl,\n    apply_email: firstEmail(description),\n    description,\n    allowed_location: j.region,\n    posted_at: new Date(posted).toISOString(),\n  });\n}\nreturn rows.length ? [{ json: { rows } }] : [];"
+        "jsCode": "// Passes when the region matches the location_pattern setting, or the countries list the country setting.\nconst settings = $('Settings').first().json.settings || {};\nconst decode = (s) => s\n  .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))\n  .replace(/&#(\\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))\n  .replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&nbsp;/g, ' ')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\n// HTML to plain text: block ends become line breaks, tags go, entities are decoded.\nconst toText = (html) => decode(String(html || '')\n  .replace(/<(br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr)\\b[^>]*>/gi, '\\n')\n  .replace(/<p\\b[^>]*>/gi, '\\n')\n  .replace(/<li\\b[^>]*>/gi, '- ')\n  .replace(/<[^>]+>/g, ''))\n  .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nconst firstEmail = (text) => (String(text).match(/[\\w.+-]+@[\\w-]+(\\.[\\w-]+)*\\.[a-z]{2,}/i) || [null])[0];\nconst week = Date.now() - 7 * 24 * 3600 * 1000;\nconst allowed = new RegExp(`\\\\b(${settings.location_pattern || 'worldwide|anywhere|global'})\\\\b`, 'i');\nconst seen = new Set();\nconst rows = [];\nfor (const { json: j } of $input.all()) {\n  const sourceUrl = j.link || j.guid;\n  if (!sourceUrl || seen.has(sourceUrl)) continue;\n  seen.add(sourceUrl);\n  const posted = Date.parse(j.pubDate);\n  if (!(posted >= week)) continue;\n  if (j.expires_at && Date.parse(j.expires_at) < Date.now()) continue;\n  if (!allowed.test(j.region || '') && !(settings.country && (j.country || '').includes(settings.country))) continue;\n  const html = decode(j.description || '');\n  const toApply = html.match(/To apply:[\\s\\S]*?href=\"([^\"]+)\"/i);\n  const description = toText(html);\n  const fullTitle = decode(j.title || '');\n  const split = fullTitle.indexOf(': ');\n  rows.push({\n    source: 'wwr',\n    source_url: sourceUrl,\n    title: split > 0 ? fullTitle.slice(split + 2) : fullTitle,\n    company: split > 0 ? fullTitle.slice(0, split) : 'Unknown',\n    apply_url: toApply ? toApply[1] : sourceUrl,\n    apply_email: firstEmail(description),\n    description,\n    allowed_location: j.region,\n    posted_at: new Date(posted).toISOString(),\n  });\n}\nreturn rows.length ? [{ json: { rows } }] : [];"
       },
       "name": "Normalise and filter",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        440,
+        660,
         300
       ],
       "id": "normalise-and-filter"
@@ -74,7 +95,7 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.8,
       "position": [
-        660,
+        880,
         300
       ],
       "id": "insert-jobs",
@@ -91,7 +112,7 @@
       "main": [
         [
           {
-            "node": "Fetch both feeds",
+            "node": "Settings",
             "type": "main",
             "index": 0
           }
@@ -102,14 +123,14 @@
       "main": [
         [
           {
-            "node": "Fetch both feeds",
+            "node": "Settings",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Fetch both feeds": {
+    "Fetch feeds": {
       "main": [
         [
           {
@@ -125,6 +146,17 @@
         [
           {
             "node": "Insert jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Fetch feeds",
             "type": "main",
             "index": 0
           }
