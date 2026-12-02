@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# Checks every workflow export in workflows/ (or the folder given) against the workflow contract, for `make check`: it
+# parses; its file, name and id are one of the contract's workflows; every workflow but errors names errors as its
+# error workflow; and it carries no credential secret, only credentials referred to by the contract's ids and names.
+# No workflow at all passes. Then, apart, the Telegram calls' retries, digest's notice when a run has no job to send, the prepare prompt's
+# rule for a stack the sheet lists with no years, and approvals' start from Telegram's webhook.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+dir=${1:-workflows}
+
+failures=0
+fail() { # fail <file> <what>
+  echo "FAIL  $1: $2"
+  failures=$((failures + 1))
+}
+
+# name -> id, and the credentials a node may name, as the workflow contract lists them.
+declare -A ids=(
+  [collect-hn]=collectHn0000001 [collect-himalayas]=collectHimalaya1 [collect-remotive]=collectRemotive1
+  [collect-wwr]=collectWwr000001 [process-jobs]=processJobs00001 [errors]=errors0000000001
+  [digest]=digest0000000001 [approvals]=approvals0000001 [telegram]=telegramCall0001
+)
+credentials='{"jobsDb0000000001": "jobs-db", "anthropic0000001": "anthropic", "telegram00000001": "telegram",
+  "telegramHook0001": "telegram-webhook", "gmail00000000001": "gmail"}'
+# What a secret looks like when an export carries one: Claude API keys, a bot token, Google's client secrets and
+# tokens, private keys.
+secrets='sk-ant-|[0-9]{8,10}:[A-Za-z0-9_-]{35}|GOCSPX-|ya29\.|1//0[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY'
+
+shopt -s nullglob
+for file in "$dir"/*.json; do
+  base=$(basename "$file" .json)
+  if ! jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
+    fail "$file" "not a JSON object"
+    continue
+  fi
+  name=$(jq -r '.name // ""' "$file")
+  id=$(jq -r '.id // ""' "$file")
+  if [[ -z ${ids[$base]:-} ]]; then
+    fail "$file" "not a workflow of the contract (${!ids[*]})"
+    continue
+  fi
+  [[ $id == "${ids[$base]}" ]] || fail "$file" "id \"$id\", want \"${ids[$base]}\""
+  [[ $name == "$base" ]] || fail "$file" "name \"$name\", want \"$base\""
+
+  error=$(jq -r '.settings.errorWorkflow // ""' "$file")
+  # telegram, a sub-workflow, names none either: n8n would run it for each call that failed, also those whose caller
+  # goes on (a tap's "message is not modified"), and the caller's own failure already reaches errors.
+  if [[ $base == errors || $base == telegram ]]; then
+    [[ -z $error ]] || fail "$file" "$base sets an error workflow of its own: \"$error\""
+  else
+    [[ $error == errors0000000001 ]] || fail "$file" "settings.errorWorkflow \"$error\", want \"errors0000000001\""
+  fi
+
+  # A node names a credential by id and name only; an export never holds its data.
+  bad=$(jq -r --argjson known "$credentials" '
+    [.nodes[]? | .name as $node | (.credentials // {}) | to_entries[] |
+      select((.value | keys) - ["id", "name"] != [] or $known[.value.id // ""] != .value.name) |
+      "\($node): \(.key) with \(.value | keys | join(", ")), id \(.value.id // "none")"] | .[]' "$file")
+  [[ -z $bad ]] || fail "$file" "a credential other than the contract's, or with more than its id and name: $bad"
+  jq -e 'has("credentials") or ([.. | objects | select(has("data") and has("type") and has("id") and (.data | type == "object"))] | length > 0)' "$file" >/dev/null &&
+    fail "$file" "carries credential data"
+  if grep -qE -- "$secrets" "$file"; then
+    fail "$file" "carries what looks like a secret, on line $(grep -nE -- "$secrets" "$file" | head -1 | cut -d: -f1)"
+  fi
+done
+
+# ---------------------------------------------------------------- digest's no-batch notice
+# A digest run that ends with no job to send tells the owner once, on Telegram, why; a run that sends a batch does
+# not, and the notice opens no batch. Runs digest's own Plan and notice code, as built, with stand-ins for n8n's
+# $input and $(), in node, or in node's image where it is not installed.
+if command -v node >/dev/null; then
+  run_node() { node - "$1"; }
+else
+  run_node() { docker run --rm -i -q -v "$(cd "$(dirname "$1")" && pwd):/w:ro" node:22.21.1-alpine node - "/w/$(basename "$1")"; }
+fi
+if [[ -f $dir/digest.json ]]; then
+  while IFS= read -r line; do
+    [[ -z $line ]] || fail "$dir/digest.json" "$line"
+  done < <(run_node "$dir/digest.json" <<'EOF' 2>&1
+const wf = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+const byName = (name) => wf.nodes.find((n) => n.name === name);
+const problems = [];
+const want = (ok, what) => { if (!ok) problems.push(what); };
+const children = (name, out) => ((wf.connections[name] || {}).main || [])[out] || [];
+// Every node from one output of a node on, stopping at Candidates (prepare's loop back).
+const below = (name, out) => {
+  const seen = new Set();
+  const queue = children(name, out).map((c) => c.node);
+  while (queue.length) {
+    const n = queue.shift();
+    if (seen.has(n) || n === 'Candidates') continue;
+    seen.add(n);
+    for (const o of (wf.connections[n] || {}).main || []) queue.push(...o.map((c) => c.node));
+  }
+  return [...seen].map(byName);
+};
+// A message sent: a call of telegram with sendMessage.
+const inputs = (n) => (n.parameters.workflowInputs || {}).value || {};
+const sends = (nodes) => nodes.filter((n) => n.type === 'n8n-nodes-base.executeWorkflow' && inputs(n).method === 'sendMessage');
+const expr = (s, $json) => new Function('$json', `return (${s.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '')});`)($json);
+const runCode = (node, items, refs = {}) => {
+  const list = (n) => refs[n].map((json) => ({ json }));
+  const $ = (n) => ({ first: () => list(n)[0], all: () => list(n), itemMatching: (i) => list(n)[i] });
+  return new Function('$input', '$', node.parameters.jsCode)({ all: () => items.map((json) => ({ json })), first: () => ({ json: items[0] }) }, $);
+};
+
+const candidates = byName('Candidates');
+const plan = byName('Plan');
+const next = byName('Next step');
+if (!candidates || !plan || !next) {
+  console.log('no Candidates, Plan or Next step');
+  process.exit(0);
+}
+// n8n runs no node after one that outputs nothing: Candidates finding no job must still reach Plan.
+want(candidates.alwaysOutputData === true, 'Candidates does not always output, so a run with no candidate stops before Plan');
+
+const sheet = '# sheet';
+const sha = require('crypto').createHash('sha256').update(sheet).digest('hex');
+const fine = { cover: 'c', answers: [], uncovered: [], sheet_sha: sha };
+const step = (rows) => {
+  try {
+    const out = runCode(plan, rows, { 'Answer sheet text': [{ data: sheet }] });
+    return { out, routes: [...new Set(out.map((item) => expr(next.parameters.output, item.json)))] };
+  } catch (e) {
+    problems.push(`Plan, given ${JSON.stringify(rows)}: ${e.message}`);
+    return { out: [], routes: [] };
+  }
+};
+const prepare = step([{ id: 1, prepared: null, state: { prepared: 0, failed: [] } }]);
+const assign = step([{ id: 1, prepared: fine, state: { prepared: 0, failed: [] } }]);
+const ends = {
+  'no candidate': step([{}]),
+  "every candidate's call failed": step([{ id: 1, prepared: null, state: { prepared: 1, failed: ['1'] } }]),
+};
+want(prepare.routes.length === 1 && assign.routes.length === 1, 'Plan routes prepare and assign each one way');
+const notices = new Set();
+for (const [what, s] of Object.entries(ends)) {
+  want(s.out.length === 1 && s.routes.length === 1, `${what}: Plan outputs ${s.out.length} items, want one, for one notice`);
+  if (s.routes.length !== 1) continue;
+  want(s.routes[0] !== prepare.routes[0] && s.routes[0] !== assign.routes[0], `${what}: routed as prepare or assign`);
+  const nodes = below('Next step', s.routes[0]);
+  want(sends(nodes).length === 1, `${what}: ${sends(nodes).length} Telegram messages below Next step's output ${s.routes[0]}, want one`);
+  want(!nodes.some((n) => /jobs\.digests/.test(n.parameters.query || '')), `${what}: the notice touches jobs.digests`);
+  sends(nodes).forEach((n) => notices.add(n.name));
+  // The notice, from what its query would read: Code nodes below in order, then the message Telegram gets.
+  const query = nodes.map((n) => n.parameters.query || '').join('\n');
+  want(/key = 'threshold'/.test(query) && /key = 'chat_id'/.test(query), `${what}: the notice reads no threshold or chat_id from jobs.settings`);
+  let items = [{ threshold: 70, chat_id: '424242', sent: 12, skipped: 3, waiting: 0 }];
+  for (const n of nodes.filter((x) => x.type === 'n8n-nodes-base.code')) items = runCode(n, items).map((item) => item.json);
+  for (const n of sends(nodes)) {
+    const body = JSON.parse(expr(inputs(n).body, items[0] || {}));
+    want(items.length === 1 && body.chat_id === '424242', `${what}: the notice goes to ${body.chat_id}, want the chat_id setting`);
+    want(/no new job qualified/.test(body.text) && /\b70\b/.test(body.text) && /12 already sent/.test(body.text) && /3 skipped/.test(body.text),
+      `${what}: the notice says ${JSON.stringify(body.text)}, without the threshold and the counts`);
+  }
+}
+for (const [what, s] of Object.entries({ prepare, assign })) {
+  const shown = sends(below('Next step', s.routes[0])).filter((n) => notices.has(n.name));
+  want(!shown.length, `${what}: reaches the no-batch notice`);
+}
+const batch = sends(below('Next step', assign.routes[0])).length;
+want(batch === 1, `assign: ${batch} Telegram messages, want the batch alone`);
+for (const p of problems) console.log(p);
+EOF
+  )
+fi
+
+# ---------------------------------------------------------------- prepare's zero years
+# The prepare prompt's rule 3 counts a stack the answer sheet lists with `none` or `0` years as answered, "0 years",
+# and still leaves a stack the sheet does not list uncovered; and digest and approvals carry that prompt as built.
+prompt=prompts/prepare.md
+# shellcheck disable=SC2016 # the backquotes are the prompt's own, not a command
+rule=$(grep -E '^3\. `uncovered`' "$prompt" || true)
+# shellcheck disable=SC2016
+for want in '`none`' '`0`' '"0 years"' 'a stack the sheet does not list, it is uncovered'; do
+  [[ $rule == *"$want"* ]] || fail "$prompt" "rule 3 (uncovered) does not say $want"
+done
+for built in "$dir"/digest.json "$dir"/approvals.json; do
+  [[ -f $built ]] || continue
+  jq -e --rawfile p "$prompt" '
+    ($p | sub("^\\s+"; "") | sub("\\s+$"; "") | "const PROMPT = \(tojson);") as $want |
+    [.nodes[] | select(.name == "Prepare jobs") | .parameters.jsCode | contains($want)] | length > 0 and all' "$built" >/dev/null ||
+    fail "$built" "does not carry $prompt as it is: run node src/build.mjs"
+done
+
+
+# ---------------------------------------------------------------- approvals by webhook
+# approvals starts from Telegram's webhook alone: a POST Webhook node at telegram/<TELEGRAM_WEBHOOK_PATH>, the path
+# from n8n's environment, which n8n refuses with 403, before any run, when the X-Telegram-Bot-Api-Secret-Token header
+# is not the credential telegram-webhook's, and answers Telegram as soon as the update is in. No schedule, getUpdates,
+# offset or busy check is left. Then Read taps, as built, reads the one update a call carries, the owner's taps only,
+# and Route tap sends each kind where it went before. bin/setup makes that credential from .env, and docker-compose.yaml puts the path
+# in n8n's environment.
+if [[ -f $dir/approvals.json ]]; then
+  while IFS= read -r line; do
+    [[ -z $line ]] || fail "$dir/approvals.json" "$line"
+  done < <(run_node "$dir/approvals.json" <<'EOF' 2>&1
+const wf = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+const byName = (name) => wf.nodes.find((n) => n.name === name);
+const problems = [];
+const want = (ok, what) => { if (!ok) problems.push(what); };
+const parents = (name) => Object.entries(wf.connections).filter(([, c]) => (c.main || []).some((o) => o.some((x) => x.node === name))).map(([n]) => n);
+const fed = new Set(Object.values(wf.connections).flatMap((c) => (c.main || []).flat().map((x) => x.node)));
+const triggers = wf.nodes.filter((n) => !fed.has(n.name));
+want(triggers.length === 1 && triggers[0].type === 'n8n-nodes-base.webhook',
+  `starts from ${triggers.map((n) => `${n.name} (${n.type})`).join(', ')}, want one Webhook node alone`);
+const hook = wf.nodes.find((n) => n.type === 'n8n-nodes-base.webhook') || { name: 'no Webhook node', parameters: {} };
+const p = hook.parameters;
+want(p.httpMethod === 'POST', `${hook.name} takes ${p.httpMethod || 'GET'}, want POST`);
+want(p.path === "={{ 'telegram/' + $env.TELEGRAM_WEBHOOK_PATH }}", `${hook.name}'s path ${JSON.stringify(p.path)}, want telegram/ and $env.TELEGRAM_WEBHOOK_PATH`);
+want(p.authentication === 'headerAuth' && (hook.credentials || {}).httpHeaderAuth && hook.credentials.httpHeaderAuth.id === 'telegramHook0001',
+  `${hook.name} checks no X-Telegram-Bot-Api-Secret-Token: want authentication headerAuth with the credential telegram-webhook`);
+want(p.responseMode === 'onReceived', `${hook.name} answers on ${p.responseMode}, want onReceived, so Telegram is answered before an Apply's minutes`);
+want(/^[0-9a-f-]{36}$/.test(hook.webhookId || ''), `${hook.name} has no webhookId`);
+const text = JSON.stringify(wf.nodes);
+for (const gone of ['getUpdates', 'telegram_state', 'execution_entity', 'scheduleTrigger', 'manualTrigger']) {
+  want(!text.includes(gone), `still has ${gone}`);
+}
+for (const gone of ['Every minute', 'Run now', 'Read offset', 'Start polling', 'Wait for taps', 'Next offset', 'Save offset', 'Poll again']) {
+  want(!byName(gone), `still has the node ${gone}`);
+}
+// Every node a Code node or an expression reads by name is there.
+for (const [, name] of text.matchAll(/\$\(\\?['"]([^'"\\]+)\\?['"]\)/g)) want(byName(name), `reads $('${name}'), which is no node`);
+
+// Read taps as built, given the one update a call carries and the chat_id its parent reads.
+const read = byName('Read taps');
+const route = byName('Route tap');
+const buttons = byName('Button taps');
+if (!read || !route || !buttons) {
+  problems.push('no Read taps, Route tap or Button taps');
+} else {
+  const chat = parents('Read taps').map(byName);
+  want(chat.length === 1 && chat[0].type === 'n8n-nodes-base.postgres' && /key = 'chat_id'/.test(chat[0].parameters.query) &&
+    parents(chat[0].name).includes(hook.name), `Read taps is not fed by ${hook.name}, then the chat_id setting`);
+  const run = (node, items, refs = {}) => {
+    const list = (n) => (refs[n] || []).map((json) => ({ json }));
+    const $ = (n) => ({ first: () => list(n)[0], all: () => list(n), itemMatching: (i) => list(n)[i] });
+    return new Function('$input', '$', node.parameters.jsCode)({ all: () => items.map((json) => ({ json })), first: () => ({ json: items[0] }) }, $)
+      .map((item) => item.json);
+  };
+  const kind = (json) => new Function('$json', `return (${route.parameters.output.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '')});`)(json);
+  const owner = 424242;
+  const tap = (data, chatId = owner) => ({ update_id: 7, callback_query: { id: 'q', data, message: { message_id: 5, chat: { id: chatId } } } });
+  const said = (text, chatId = owner) => ({ update_id: 8, message: { message_id: 6, text, chat: { id: chatId } } });
+  const cases = [
+    ['a tick', tap('t:3:2'), 0, true], ['Skip all', tap('s:3'), 1, true], ['Apply selected', tap('a:3'), 2, true],
+    ['#n Applied', tap('ja:9'), 3, true], ['#n Failed', tap('jf:9'), 3, true], ['/status', said('/status'), 4, false],
+    ['another chat\'s tap', tap('a:3', 999), null], ['another chat\'s /status', said('/status', 999), null], ['a word', said('hi'), null],
+  ];
+  for (const [what, update, out, answered] of cases) {
+    let taps;
+    try {
+      taps = run(read, [{ chat_id: String(owner) }], { [hook.name]: [{ headers: {}, params: {}, query: {}, body: update }] });
+    } catch (e) {
+      problems.push(`Read taps, given ${what}: ${e.message}`);
+      continue;
+    }
+    if (out === null) {
+      want(taps.length === 0, `${what}: Read taps outputs ${taps.length} taps, want none`);
+      continue;
+    }
+    want(taps.length === 1 && kind(taps[0]) === out, `${what}: Read taps outputs ${JSON.stringify(taps)}, want one, to Route tap's output ${out}`);
+    want(run(buttons, taps).length === (answered ? 1 : 0), `${what}: ${answered ? 'not answered' : 'answered'} as a button tap`);
+  }
+}
+for (const p of problems) console.log(p);
+EOF
+  )
+  # shellcheck disable=SC2016 # Compose's own
+  grep -qF 'TELEGRAM_WEBHOOK_PATH: ${TELEGRAM_WEBHOOK_PATH:?}' docker-compose.yaml ||
+    fail docker-compose.yaml "does not put TELEGRAM_WEBHOOK_PATH in n8n's environment"
+  up=bin/setup
+  # shellcheck disable=SC2016 # jq's own
+  for want in 'id: "telegramHook0001", name: "telegram-webhook", type: "httpHeaderAuth"' \
+    'data: {name: "X-Telegram-Bot-Api-Secret-Token", value: env.TELEGRAM_WEBHOOK_SECRET}'; do
+    grep -qF -- "$want" "$up" || fail "$up" "does not have $want"
+  done
+fi
+
+# ---------------------------------------------------------------- Telegram calls retried
+# digest's and approvals' 10 Telegram calls go through the sub-workflow telegram, one call a run, in order; no
+# workflow but telegram calls api.telegram.org itself. telegram tries a call again after 10, 30 and 60 s when no answer
+# came (a reset, a refused connection, a timeout) or Telegram answered 429 or 5xx, then fails with the last error; any
+# other 4xx fails at once, and a caller that went on past a failed call before still does. Runs telegram as built, its
+# Code and Switch nodes, with stand-ins for HTTP Request's answers and the Wait node.
+while IFS= read -r line; do
+  [[ -z $line ]] || fail "$dir/telegram.json" "$line"
+done < <(run_node "$dir/telegram.json" <<'EOF' 2>&1
+const fs = require('fs');
+const path = require('path');
+const dir = path.dirname(process.argv[2]);
+const load = (name) => (fs.existsSync(path.join(dir, `${name}.json`)) ? JSON.parse(fs.readFileSync(path.join(dir, `${name}.json`), 'utf8')) : null);
+const problems = [];
+const want = (ok, what) => { if (!ok) problems.push(what); };
+const expr = (s, json) => new Function('$json', `return (${String(s).replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '')});`)(json);
+
+// The callers: name -> whether the run goes on when the call fails (onError continueRegularOutput), as before.
+const callers = {
+  digest: { 'Send batch': false, 'Send notice': false },
+  approvals: {
+    'Answer taps': true, 'Show ticks': true, 'Show marks': true, 'Close skipped batch': true, 'Close applied batch': true,
+    'Send to-fill': false, 'Reply to batch': false, 'Send status': false,
+  },
+};
+for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'telegram.json')) {
+  want(!fs.readFileSync(path.join(dir, file), 'utf8').includes('api.telegram.org'), `${file} calls api.telegram.org itself, not through telegram`);
+}
+for (const [name, nodes] of Object.entries(callers)) {
+  const wf = load(name);
+  if (!wf) continue;
+  const calls = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.executeWorkflow').map((n) => n.name).sort();
+  want(JSON.stringify(calls) === JSON.stringify(Object.keys(nodes).sort()), `${name} calls telegram from ${calls.join(', ') || 'no node'}, want ${Object.keys(nodes).join(', ')}`);
+  for (const [node, goesOn] of Object.entries(nodes)) {
+    const n = wf.nodes.find((x) => x.name === node) || { parameters: {} };
+    const p = n.parameters;
+    const inputs = (p.workflowInputs || {}).value || {};
+    want(n.type === 'n8n-nodes-base.executeWorkflow' && (p.workflowId || {}).value === 'telegramCall0001' && p.mode === 'each' &&
+      /^\w+$/.test(inputs.method || '') && /JSON\.stringify/.test(inputs.body || ''),
+      `${name}: ${node} does not call telegram once per item with a Bot API method and a JSON body`);
+    want((n.onError === 'continueRegularOutput') === goesOn, `${name}: ${node} ${goesOn ? 'stops the run' : 'goes on'} when its call fails`);
+  }
+}
+
+const wf = load('telegram');
+if (!wf) {
+  problems.push('no telegram workflow');
+} else {
+  const byName = (name) => wf.nodes.find((n) => n.name === name);
+  const children = (name, out) => (((wf.connections[name] || {}).main || [])[out] || []).map((c) => c.node);
+  const trigger = wf.nodes.find((n) => n.type === 'n8n-nodes-base.executeWorkflowTrigger') || { name: 'no trigger', parameters: {} };
+  const inputs = ((trigger.parameters.workflowInputs || {}).values || []).map((v) => v.name).sort();
+  want(JSON.stringify(inputs) === '["body","method"]', `${trigger.name} takes ${inputs.join(', ') || 'nothing'}, want method and body`);
+  const http = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.httpRequest');
+  want(http.length === 1, `${http.length} HTTP Request nodes, want one`);
+  const call = http[0] || { name: 'no HTTP Request', parameters: { options: {} } };
+  const p = call.parameters;
+  const r = ((p.options.response || {}).response) || {};
+  want(p.method === 'POST' && p.url === `=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/{{ $('${trigger.name}').first().json.method }}`,
+    `${call.name} calls ${p.method} ${p.url}, want POST to the bot token's method from ${trigger.name}`);
+  want(p.jsonBody === `={{ $('${trigger.name}').first().json.body }}`, `${call.name} does not send ${trigger.name}'s body`);
+  // Every answer comes out as one, to be read: any status, and no answer as { error }.
+  want(r.fullResponse === true && r.neverError === true && call.onError === 'continueRegularOutput',
+    `${call.name} fails on a status or on no answer, want both as output to read`);
+  want(children(trigger.name, 0).join() === call.name, `${trigger.name} does not go to ${call.name}`);
+
+  // One call: from the trigger on, each HTTP Request given the next answer, until a node with nothing after it.
+  const run = (answers) => {
+    const seen = { waits: [], tries: 0 };
+    const runs = {};
+    let node = call.name;
+    let items = [];
+    for (let step = 0; step < 100; step++) {
+      const n = byName(node);
+      let out = 0;
+      if (n.type === 'n8n-nodes-base.httpRequest') {
+        if (seen.tries >= answers.length) return { ...seen, error: 'tried more than the ' + answers.length + ' answers given' };
+        items = [answers[seen.tries++]];
+      } else if (n.type === 'n8n-nodes-base.code') {
+        const $ = (name) => ({ first: () => ({ json: name === trigger.name ? { method: 'sendMessage', body: '{}' } : undefined }) });
+        items = new Function('$input', '$', '$runIndex', n.parameters.jsCode)({ all: () => items.map((json) => ({ json })), first: () => ({ json: items[0] }) }, $, runs[n.name] || 0)
+          .map((item) => item.json);
+      } else if (n.type === 'n8n-nodes-base.switch') {
+        out = expr(n.parameters.output, items[0]);
+      } else if (n.type === 'n8n-nodes-base.wait') {
+        if (n.parameters.resume !== 'timeInterval' || n.parameters.unit !== 'seconds') return { ...seen, error: `${n.name} does not wait seconds` };
+        seen.waits.push(Number(expr(n.parameters.amount, items[0])));
+      } else if (n.type === 'n8n-nodes-base.stopAndError') {
+        return { ...seen, error: expr(n.parameters.errorMessage, items[0]) };
+      } else {
+        return { ...seen, error: `${n.name}: ${n.type} not expected` };
+      }
+      runs[n.name] = (runs[n.name] || 0) + 1;
+      const next = children(n.name, out);
+      if (!next.length) return { ...seen, output: items };
+      node = next[0];
+    }
+    return { ...seen, error: 'no end after 100 nodes' };
+  };
+  const ok = { ok: true, result: { message_id: 42 } };
+  const said = (statusCode, body) => ({ statusCode, statusMessage: '', headers: {}, body });
+  const reset = { error: { message: 'read ECONNRESET', code: 'ECONNRESET' } };
+  const timeout = { error: { message: 'timeout of 30000ms exceeded', code: 'ECONNABORTED' } };
+  const cases = [
+    ['a reset, then an answer', [reset, said(200, ok)], [10], ok],
+    ['a timeout twice, then an answer', [timeout, timeout, said(200, ok)], [10, 30], ok],
+    ['429, then an answer', [said(429, { ok: false, description: 'Too Many Requests: retry after 3' }), said(200, ok)], [10], ok],
+    ['503 three times, then an answer', [said(503, 'down'), said(503, 'down'), said(503, 'down'), said(200, ok)], [10, 30, 60], ok],
+    ['4 resets', [reset, reset, reset, reset], [10, 30, 60], /^Telegram sendMessage: read ECONNRESET, after 4 tries$/],
+    ['4 answers of 502', [said(502, 'bad gateway'), said(502, 'x'), said(502, 'x'), said(502, 'bad gateway')], [10, 30, 60], /502 bad gateway, after 4 tries/],
+    ['400', [said(400, { ok: false, description: 'Bad Request: message is not modified' })], [], /^Telegram sendMessage: 400 Bad Request: message is not modified$/],
+    ['403', [said(403, { ok: false, description: 'Forbidden: bot was blocked by the user' })], [], /403 Forbidden/],
+  ];
+  for (const [what, answers, waits, end] of cases) {
+    let got;
+    try {
+      got = run(answers);
+    } catch (e) {
+      problems.push(`${what}: ${e.message}`);
+      continue;
+    }
+    want(JSON.stringify(got.waits) === JSON.stringify(waits), `${what}: waits ${JSON.stringify(got.waits)} s, want ${JSON.stringify(waits)}`);
+    want(got.tries === answers.length, `${what}: ${got.tries} tries, want ${answers.length}`);
+    if (end instanceof RegExp) {
+      want(typeof got.error === 'string' && end.test(got.error), `${what}: ${got.error ? 'fails with ' + JSON.stringify(got.error) : 'does not fail'}, want ${end}`);
+    } else {
+      want(!got.error && JSON.stringify(got.output) === JSON.stringify([end]), `${what}: gives ${got.error || JSON.stringify(got.output)}, want Telegram's answer alone`);
+    }
+  }
+}
+for (const p of problems) console.log(p);
+EOF
+)
+
+if ((failures)); then
+  echo "$failures failed"
+  exit 1
+fi

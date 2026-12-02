@@ -1,0 +1,142 @@
+{
+  "id": "collectRemotive1",
+  "name": "collect-remotive",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7,19 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "schedule",
+      "notes": "07:00 and 19:00 UTC",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        500
+      ],
+      "id": "run-now"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Remotive asks for at most about 4 calls a day; this runs twice.\n// GET with a 30 s timeout, up to 3 tries a minute apart.\nconst get = async (url) => {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await this.helpers.httpRequest({ url, timeout: 30000 });\n    } catch (error) {\n      if (attempt === 3) throw new Error(`GET ${url} failed 3 times: ${error.message}`);\n      await new Promise((resolve) => setTimeout(resolve, 60000));\n    }\n  }\n};\nconst res = await get('https://remotive.com/api/remote-jobs?category=software-dev');\nreturn (res.jobs || []).map((json) => ({ json }));"
+      },
+      "name": "Fetch jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "id": "fetch-jobs"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Passes when candidate_required_location allows worldwide.\nconst decode = (s) => s\n  .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))\n  .replace(/&#(\\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))\n  .replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&nbsp;/g, ' ')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\n// HTML to plain text: block ends become line breaks, tags go, entities are decoded.\nconst toText = (html) => decode(String(html || '')\n  .replace(/<(br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr)\\b[^>]*>/gi, '\\n')\n  .replace(/<p\\b[^>]*>/gi, '\\n')\n  .replace(/<li\\b[^>]*>/gi, '- ')\n  .replace(/<[^>]+>/g, ''))\n  .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nconst firstEmail = (text) => (String(text).match(/[\\w.+-]+@[\\w-]+(\\.[\\w-]+)*\\.[a-z]{2,}/i) || [null])[0];\nconst week = Date.now() - 7 * 24 * 3600 * 1000;\nconst allowed = /\\b(worldwide|anywhere|global)\\b/i;\nconst rows = [];\nfor (const { json: j } of $input.all()) {\n  const posted = Date.parse(/[zZ]|[+-]\\d\\d:?\\d\\d$/.test(j.publication_date) ? j.publication_date : `${j.publication_date}Z`);\n  if (!(posted >= week)) continue;\n  if (!allowed.test(j.candidate_required_location || '')) continue;\n  const description = toText(j.description);\n  rows.push({\n    source: 'remotive',\n    source_url: j.url,\n    title: j.title,\n    company: j.company_name || 'Unknown',\n    apply_url: j.url,\n    apply_email: firstEmail(description),\n    description,\n    allowed_location: j.candidate_required_location,\n    posted_at: new Date(posted).toISOString(),\n  });\n}\nreturn rows.length ? [{ json: { rows } }] : [];"
+      },
+      "name": "Normalise and filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "id": "normalise-and-filter"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO jobs.jobs (source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at)\nSELECT source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at\nFROM jsonb_to_recordset($1::jsonb) AS r (\n  source text, source_url text, title text, company text, apply_url text, apply_email text,\n  description text, allowed_location text, posted_at timestamptz)\nON CONFLICT DO NOTHING\nRETURNING id, source, company, title;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.rows) }}"
+        }
+      },
+      "name": "Insert jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        660,
+        300
+      ],
+      "id": "insert-jobs",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Fetch jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule": {
+      "main": [
+        [
+          {
+            "node": "Fetch jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch jobs": {
+      "main": [
+        [
+          {
+            "node": "Normalise and filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise and filter": {
+      "main": [
+        [
+          {
+            "node": "Insert jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "errors0000000001"
+  },
+  "pinData": {},
+  "tags": []
+}

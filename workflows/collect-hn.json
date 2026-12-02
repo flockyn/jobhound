@@ -1,0 +1,174 @@
+{
+  "id": "collectHn0000001",
+  "name": "collect-hn",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "schedule",
+      "notes": "Daily 08:00 UTC",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        500
+      ],
+      "id": "run-now"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT coalesce(array_agg(substring(source_url FROM 'id=([0-9]+)')), '{}') AS ids FROM jobs.jobs WHERE source = 'hn';",
+        "options": {}
+      },
+      "name": "Stored comments",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        220,
+        300
+      ],
+      "id": "stored-comments",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// The whoishiring user's newest \"Who is hiring\" story, and its top-level comments not stored yet.\n// GET with a 30 s timeout, up to 3 tries a minute apart.\nconst get = async (url) => {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await this.helpers.httpRequest({ url, timeout: 30000 });\n    } catch (error) {\n      if (attempt === 3) throw new Error(`GET ${url} failed 3 times: ${error.message}`);\n      await new Promise((resolve) => setTimeout(resolve, 60000));\n    }\n  }\n};\nconst base = 'https://hacker-news.firebaseio.com/v0';\nconst stored = new Set(($input.first().json.ids || []).map(String));\nconst user = await get(`${base}/user/whoishiring.json`);\nlet story;\nfor (const id of (user.submitted || []).slice(0, 10)) {\n  const item = await get(`${base}/item/${id}.json`);\n  if (item && /^Ask HN: Who is hiring\\?/i.test(item.title || '')) {\n    story = item;\n    break;\n  }\n}\nif (!story) throw new Error('No \"Ask HN: Who is hiring?\" story among whoishiring\\'s 10 newest posts');\nconst fresh = (story.kids || []).filter((id) => !stored.has(String(id)));\nconst comments = [];\nfor (let i = 0; i < fresh.length; i += 20) {\n  const batch = await Promise.all(fresh.slice(i, i + 20).map((id) => get(`${base}/item/${id}.json`)));\n  comments.push(...batch.filter((c) => c && !c.deleted && !c.dead && c.text));\n}\nreturn comments.map((json) => ({ json }));"
+      },
+      "name": "Fetch new comments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "id": "fetch-new-comments"
+    },
+    {
+      "parameters": {
+        "jsCode": "// A comment opens with \"Company | Role | Location | ...\". HN has no location field:\n// a post passes when that line says REMOTE, and its allowed location stays unknown.\nconst decode = (s) => s\n  .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))\n  .replace(/&#(\\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))\n  .replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&nbsp;/g, ' ')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\n// HTML to plain text: block ends become line breaks, tags go, entities are decoded.\nconst toText = (html) => decode(String(html || '')\n  .replace(/<(br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr)\\b[^>]*>/gi, '\\n')\n  .replace(/<p\\b[^>]*>/gi, '\\n')\n  .replace(/<li\\b[^>]*>/gi, '- ')\n  .replace(/<[^>]+>/g, ''))\n  .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nconst firstEmail = (text) => (String(text).match(/[\\w.+-]+@[\\w-]+(\\.[\\w-]+)*\\.[a-z]{2,}/i) || [null])[0];\nconst week = Date.now() - 7 * 24 * 3600 * 1000;\nconst rows = [];\nfor (const { json: c } of $input.all()) {\n  if (c.time * 1000 < week) continue;\n  const html = decode(String(c.text));\n  const text = toText(c.text);\n  const head = text.split('\\n')[0].trim();\n  if (!/\\bremote\\b/i.test(head) || /\\b(no|not)\\s+remote\\b/i.test(head)) continue;\n  const parts = head.split('|').map((s) => s.trim()).filter(Boolean);\n  const company = (parts[0] || 'Unknown').slice(0, 120);\n  const title = (parts.length > 1 ? parts.slice(1).join(' | ') : head).slice(0, 300);\n  const links = [...html.matchAll(/href=\"([^\"]+)\"/gi)].map((m) => m[1]);\n  const mailto = links.find((l) => l.startsWith('mailto:'));\n  rows.push({\n    source: 'hn',\n    source_url: `https://news.ycombinator.com/item?id=${c.id}`,\n    title,\n    company,\n    apply_url: links.find((l) => /^https?:/.test(l) && /apply|career|jobs|greenhouse|lever\\.co|ashbyhq|workable|recruitee|bamboohr|teamtailor|personio/i.test(l)) || null,\n    apply_email: mailto ? mailto.slice(7).split('?')[0] : firstEmail(text),\n    description: text,\n    allowed_location: null,\n    posted_at: new Date(c.time * 1000).toISOString(),\n  });\n}\nreturn rows.length ? [{ json: { rows } }] : [];"
+      },
+      "name": "Normalise and filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "id": "normalise-and-filter"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO jobs.jobs (source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at)\nSELECT source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at\nFROM jsonb_to_recordset($1::jsonb) AS r (\n  source text, source_url text, title text, company text, apply_url text, apply_email text,\n  description text, allowed_location text, posted_at timestamptz)\nON CONFLICT DO NOTHING\nRETURNING id, source, company, title;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.rows) }}"
+        }
+      },
+      "name": "Insert jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        880,
+        300
+      ],
+      "id": "insert-jobs",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Stored comments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule": {
+      "main": [
+        [
+          {
+            "node": "Stored comments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stored comments": {
+      "main": [
+        [
+          {
+            "node": "Fetch new comments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch new comments": {
+      "main": [
+        [
+          {
+            "node": "Normalise and filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise and filter": {
+      "main": [
+        [
+          {
+            "node": "Insert jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "errors0000000001"
+  },
+  "pinData": {},
+  "tags": []
+}
