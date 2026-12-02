@@ -6,7 +6,7 @@ build:
 
 ## test    Test the built workflows' logic
 test:
-	node --test src/lib.test.js
+	node --test src/*.test.js
 
 ## check   Test, then check the workflow exports, the Compose file and the scripts
 check: test
