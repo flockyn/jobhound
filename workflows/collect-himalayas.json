@@ -1,0 +1,174 @@
+{
+  "id": "collectHimalaya1",
+  "name": "collect-himalayas",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 7 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "schedule",
+      "notes": "Daily 07:30",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        500
+      ],
+      "id": "run-now"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT jsonb_object_agg(key, value) AS settings FROM jobs.settings;",
+        "options": {}
+      },
+      "name": "Settings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        220,
+        300
+      ],
+      "id": "search-terms",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Newest first for each search term (setting himalayas_terms), open to the country_code setting (worldwide included), 20 a page,\n// until a page reaches jobs older than 7 days.\n// The search endpoint pages with ?page=; the cursor is only on the browse feed.\n// The owner's settings (jobs.settings, see README): what to fetch and where a job must be open to.\nconst settings = $('Settings').first().json.settings || {};\nconst csv = (key, fallback) => String(settings[key] ?? fallback).split(',').map((t) => t.trim()).filter(Boolean);\nif (!csv('sources', 'hn,himalayas,remotive,wwr').includes('himalayas')) return [];\n// GET with a 30 s timeout, up to 3 tries a minute apart.\nconst get = async (url) => {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await this.helpers.httpRequest({ url, timeout: 30000 });\n    } catch (error) {\n      if (attempt === 3) throw new Error(`GET ${url} failed 3 times: ${error.message}`);\n      await new Promise((resolve) => setTimeout(resolve, 60000));\n    }\n  }\n};\nconst terms = csv('himalayas_terms', '');\nconst country = settings.country_code ? `&country=${encodeURIComponent(settings.country_code)}` : '';\nconst weekAgo = Date.now() / 1000 - 7 * 24 * 3600;\nconst jobs = [];\nfor (const term of terms) {\n  for (let page = 1; page <= 5; page++) {\n    const res = await get(`https://himalayas.app/jobs/api/search?q=${encodeURIComponent(term)}${country}&sort=recent&page=${page}`);\n    const list = res.jobs || [];\n    jobs.push(...list);\n    if (list.length < 20 || list.some((j) => Number(j.pubDate) < weekAgo)) break;\n  }\n}\nreturn jobs.map((json) => ({ json }));"
+      },
+      "name": "Fetch jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "id": "fetch-jobs"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Passes when the job has no country limit or lists the country setting, and no time zone limit or includes\n// the utc_offset setting (no utc_offset: any).\nconst settings = $('Settings').first().json.settings || {};\nconst decode = (s) => s\n  .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))\n  .replace(/&#(\\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))\n  .replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&nbsp;/g, ' ')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\n// HTML to plain text: block ends become line breaks, tags go, entities are decoded.\nconst toText = (html) => decode(String(html || '')\n  .replace(/<(br|\\/p|\\/div|\\/li|\\/h[1-6]|\\/tr)\\b[^>]*>/gi, '\\n')\n  .replace(/<p\\b[^>]*>/gi, '\\n')\n  .replace(/<li\\b[^>]*>/gi, '- ')\n  .replace(/<[^>]+>/g, ''))\n  .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\nconst firstEmail = (text) => (String(text).match(/[\\w.+-]+@[\\w-]+(\\.[\\w-]+)*\\.[a-z]{2,}/i) || [null])[0];\nconst week = Date.now() - 7 * 24 * 3600 * 1000;\nconst list = (v) => (Array.isArray(v) ? v : typeof v === 'string' && v.startsWith('[') ? JSON.parse(v) : []);\nconst utc = (z) => `UTC${z >= 0 ? '+' : ''}${z}`;\nconst offset = settings.utc_offset ? Number(settings.utc_offset) : null;\nconst seen = new Set();\nconst rows = [];\nfor (const { json: j } of $input.all()) {\n  if (!j.guid || seen.has(j.guid)) continue;\n  seen.add(j.guid);\n  const posted = Number(j.pubDate) * 1000;\n  if (!(posted >= week)) continue;\n  const countries = list(j.locationRestrictions);\n  const zones = list(j.timezoneRestrictions).map(Number);\n  if (countries.length && !countries.includes(settings.country)) continue;\n  if (zones.length && offset !== null && !zones.includes(offset)) continue;\n  const where = countries.length ? countries.join(', ') : 'Worldwide';\n  const description = toText(j.description || j.excerpt);\n  rows.push({\n    source: 'himalayas',\n    source_url: j.guid,\n    title: j.title,\n    company: j.companyName || 'Unknown',\n    apply_url: j.applicationLink || null,\n    apply_email: firstEmail(description),\n    description,\n    allowed_location: zones.length ? `${where}; ${utc(Math.min(...zones))}${zones.length > 1 ? ` to ${utc(Math.max(...zones))}` : ''}` : where,\n    posted_at: new Date(posted).toISOString(),\n  });\n}\nreturn rows.length ? [{ json: { rows } }] : [];"
+      },
+      "name": "Normalise and filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "id": "normalise-and-filter"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO jobs.jobs (source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at)\nSELECT source, source_url, title, company, apply_url, apply_email, description, allowed_location, posted_at\nFROM jsonb_to_recordset($1::jsonb) AS r (\n  source text, source_url text, title text, company text, apply_url text, apply_email text,\n  description text, allowed_location text, posted_at timestamptz)\nON CONFLICT DO NOTHING\nRETURNING id, source, company, title;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.rows) }}"
+        }
+      },
+      "name": "Insert jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        880,
+        300
+      ],
+      "id": "insert-jobs",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch jobs": {
+      "main": [
+        [
+          {
+            "node": "Normalise and filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise and filter": {
+      "main": [
+        [
+          {
+            "node": "Insert jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Fetch jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "errors0000000001"
+  },
+  "pinData": {},
+  "tags": []
+}

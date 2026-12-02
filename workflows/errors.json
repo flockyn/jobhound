@@ -1,0 +1,94 @@
+{
+  "id": "errors0000000001",
+  "name": "errors",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "id": "error-trigger"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT value FROM jobs.settings WHERE key = 'chat_id';",
+        "options": {}
+      },
+      "name": "Owner chat id",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        220,
+        300
+      ],
+      "id": "owner-chat-id",
+      "credentials": {
+        "postgres": {
+          "id": "jobsDb0000000001",
+          "name": "jobs-db"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.value }}",
+        "text": "={{ (() => {\n  // Telegram reads the text as HTML, so the error's own text is escaped.\n  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n  const e = $('Error Trigger').item.json;\n  return [\n    `<b>n8n: ${esc(e.workflow?.name ?? 'a workflow')} failed</b>`,\n    `Node: ${esc(e.execution?.lastNodeExecuted ?? e.trigger?.error?.node?.name ?? 'unknown')}`,\n    `Error: ${esc(e.execution?.error?.message ?? e.trigger?.error?.message ?? 'unknown')}`,\n    esc(e.execution?.url ?? ''),\n  ].filter(Boolean).join('\\n');\n})() }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Tell the owner",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        300
+      ],
+      "id": "tell-the-owner",
+      "credentials": {
+        "telegramApi": {
+          "id": "telegram00000001",
+          "name": "telegram"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Owner chat id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner chat id": {
+      "main": [
+        [
+          {
+            "node": "Tell the owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "tags": []
+}

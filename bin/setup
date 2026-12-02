@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# setup: starts jobhound from .env and files/, and is safe to rerun after any change. Applies each of migrations/*.sql
+# once, seeds jobs.settings from .env and files/profile.md, makes n8n's owner login once, loads the credentials and
+# workflows/*.json with bin/load when they changed, and points Telegram's webhook at approvals.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+[[ -s .env ]] || { echo "setup: .env is missing: copy .env.example and fill it in" >&2; exit 1; }
+[[ -s files/profile.md ]] || { echo "setup: files/profile.md is missing: copy examples/profile.md and fill it in" >&2; exit 1; }
+[[ -s files/answers.md ]] || echo "setup: files/answers.md is missing: no application can be prepared until it exists" >&2
+# KEY=VALUE lines, read as written (a pattern's | and \ included), not run as shell; quotes around a value go.
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+  key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+  if [[ $value =~ ^"(.*)"$ || $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+  export "$key=$value"
+done <.env
+for key in N8N_BASE_URL N8N_ENCRYPTION_KEY POSTGRES_PASSWORD N8N_OWNER_EMAIL N8N_OWNER_PASSWORD \
+  TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_WEBHOOK_PATH TELEGRAM_WEBHOOK_SECRET; do
+  [[ -n ${!key:-} ]] || { echo "setup: .env has no $key" >&2; exit 1; }
+done
+# The AI: Claude by default, or any server of the Chat Completions API. Its models and address reach n8n's
+# environment (docker-compose.yaml), its key only its credential.
+export AI_PROVIDER=${AI_PROVIDER:-anthropic}
+case $AI_PROVIDER in
+anthropic)
+  [[ -n ${ANTHROPIC_API_KEY:-} ]] || { echo "setup: .env has no ANTHROPIC_API_KEY" >&2; exit 1; }
+  export AI_SCORE_MODEL=${AI_SCORE_MODEL:-claude-haiku-5-5} AI_PREPARE_MODEL=${AI_PREPARE_MODEL:-claude-sonnet-5-5}
+  ;;
+openai-compatible)
+  for key in AI_BASE_URL AI_SCORE_MODEL AI_PREPARE_MODEL; do
+    [[ -n ${!key:-} ]] || { echo "setup: AI_PROVIDER is openai-compatible, and .env has no $key" >&2; exit 1; }
+  done
+  ;;
+*) echo "setup: AI_PROVIDER is $AI_PROVIDER, want anthropic or openai-compatible" >&2; exit 1 ;;
+esac
+[[ $TELEGRAM_CHAT_ID =~ ^-?[0-9]+$ ]] || { echo "setup: TELEGRAM_CHAT_ID is not a chat id" >&2; exit 1; }
+# Telegram takes only these letters in a secret_token; long enough not to be guessed.
+for key in TELEGRAM_WEBHOOK_PATH TELEGRAM_WEBHOOK_SECRET; do
+  [[ ${!key} =~ ^[A-Za-z0-9_-]{32,256}$ ]] || { echo "setup: $key is not 32 to 256 of A-Z, a-z, 0-9, _ and -" >&2; exit 1; }
+done
+
+n8n() { docker compose "$@"; }
+psql() { n8n exec -T -e PGOPTIONS='-c client_min_messages=warning' postgres psql -X -q -v ON_ERROR_STOP=1 -U n8n -d n8n "$@"; }
+n8n up -d --wait --quiet-pull postgres
+# Postgres takes its password at its first start only; follow .env's after.
+psql -v password="$POSTGRES_PASSWORD" <<'SQL'
+alter role n8n password :'password';
+SQL
+
+# Each migration once, in order, in one transaction with its record.
+psql -c 'create table if not exists public.jobhound_migrations (name text primary key, applied_at timestamptz not null default now())'
+for file in migrations/*.sql; do
+  name=$(basename "$file")
+  if [[ -z $(psql -tA -v name="$name" <<<"select 1 from public.jobhound_migrations where name = :'name'") ]]; then
+    { cat "$file"; printf "insert into public.jobhound_migrations (name) values ('%s');\n" "$name"; } | psql --single-transaction
+    echo "setup: applied $name" >&2
+  fi
+done
+
+# The settings follow .env and files/profile.md on every run.
+settings=(threshold "${THRESHOLD:-70}" chat_id "$TELEGRAM_CHAT_ID" timezone "${TIMEZONE:-UTC}"
+  sources "${SOURCES:-himalayas,remotive,wwr,hn}" himalayas_terms "${HIMALAYAS_TERMS:-}"
+  remotive_categories "${REMOTIVE_CATEGORIES:-software-dev}" wwr_categories "${WWR_CATEGORIES:-back-end-programming,full-stack-programming}"
+  country "${COUNTRY:-}" country_code "${COUNTRY_CODE:-}" utc_offset "${UTC_OFFSET:-}"
+  location_pattern "${LOCATION_PATTERN:-worldwide|anywhere|global}" profile "$(<files/profile.md)")
+args=() values=()
+for ((i = 0; i < ${#settings[@]}; i += 2)); do
+  args+=(-v "k$i=${settings[i]}" -v "v$i=${settings[i + 1]}")
+  values+=("(:'k$i', :'v$i')")
+done
+psql "${args[@]}" <<SQL
+insert into jobs.settings (key, value) values $(IFS=,; echo "${values[*]}")
+  on conflict (key) do update set value = excluded.value;
+SQL
+
+N8N_SECRETS=$(printf '%s\n' "$N8N_ENCRYPTION_KEY" "$POSTGRES_PASSWORD" "$TELEGRAM_BOT_TOKEN" "$TELEGRAM_WEBHOOK_PATH" \
+  "$N8N_BASE_URL" "${TIMEZONE:-UTC}" | sha256sum | cut -d' ' -f1)
+export N8N_SECRETS
+n8n up -d --wait --quiet-pull n8n
+
+# The owner login, once, through n8n's own setup, as its first page would.
+# shellcheck disable=SC2016
+n8n exec -T -e N8N_OWNER_EMAIL -e N8N_OWNER_PASSWORD n8n node -e '
+  (async () => {
+    const rest = "http://127.0.0.1:5678/rest";
+    const settings = await (await fetch(`${rest}/settings`)).json();
+    if (!settings.data.userManagement.showSetupOnFirstLoad) return;
+    const r = await fetch(`${rest}/owner/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: process.env.N8N_OWNER_EMAIL, password: process.env.N8N_OWNER_PASSWORD, firstName: "Owner", lastName: "jobhound" }),
+    });
+    if (!r.ok) throw new Error(`owner setup: ${r.status} ${await r.text()}`);
+    console.error("setup: made the owner login");
+  })().catch((e) => { console.error(`setup: ${e.message}`); process.exit(1); });'
+
+# The credentials, by the ids the workflows name. Gmail only until it exists: your sign-in adds its token to it,
+# which an import would drop. Without a Google client it is made empty, as approvals cannot be published without
+# it; an email application then fails until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set and the credential
+# deleted in n8n, for the next bin/setup to make again.
+gmail=false
+if [[ -z $(psql -tA -c "select 1 from credentials_entity where id = 'gmail00000000001'") ]]; then
+  if [[ -n ${GOOGLE_CLIENT_ID:-} && -n ${GOOGLE_CLIENT_SECRET:-} ]]; then
+    gmail=true
+  else
+    gmail=true
+    echo "setup: credential gmail made empty: no GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env, so email applications fail" >&2
+  fi
+fi
+# The secrets pass in the environment, never as an argument another user could read.
+# shellcheck disable=SC2016 # jq's own
+jq -n --argjson gmail "$gmail" '[
+  {id: "jobsDb0000000001", name: "jobs-db", type: "postgres",
+    data: {host: "postgres", port: 5432, database: "n8n", user: "n8n", password: env.POSTGRES_PASSWORD, ssl: "disable"}},
+  # Both, whichever AI_PROVIDER is, as the workflows name both; the one not in use holds a stand-in.
+  {id: "anthropic0000001", name: "anthropic", type: "anthropicApi", data: {apiKey: (env.ANTHROPIC_API_KEY // "unused")}},
+  {id: "openai0000000001", name: "openai", type: "openAiApi",
+    data: {apiKey: ((env.AI_API_KEY // "") | if . == "" then "none" else . end), url: (env.AI_BASE_URL // "https://api.openai.com/v1")}},
+  {id: "telegram00000001", name: "telegram", type: "telegramApi",
+    data: {accessToken: env.TELEGRAM_BOT_TOKEN, baseUrl: "https://api.telegram.org"}},
+  {id: "telegramHook0001", name: "telegram-webhook", type: "httpHeaderAuth",
+    data: {name: "X-Telegram-Bot-Api-Secret-Token", value: env.TELEGRAM_WEBHOOK_SECRET}},
+  (if $gmail then {id: "gmail00000000001", name: "gmail", type: "gmailOAuth2",
+    data: {clientId: (env.GOOGLE_CLIENT_ID // ""), clientSecret: (env.GOOGLE_CLIENT_SECRET // "")}} else empty end)
+]' | bin/load .loaded workflows
+
+# Telegram pushes each tap to approvals' webhook, with the secret_token n8n checks.
+hook="${N8N_BASE_URL%/}/webhook/telegram/$TELEGRAM_WEBHOOK_PATH"
+if [[ $hook != https://* ]]; then
+  echo "setup: Telegram's webhook not set: N8N_BASE_URL is not https" >&2
+else
+  jq -n --arg url "$hook" --arg secret "$TELEGRAM_WEBHOOK_SECRET" \
+    '{url: $url, secret_token: $secret, allowed_updates: ["message", "callback_query"]}' |
+    curl -fsS -o /dev/null -H 'content-type: application/json' -d @- "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook"
+  echo "setup: Telegram's webhook set" >&2
+fi
+echo "setup: done; n8n is at $N8N_BASE_URL" >&2

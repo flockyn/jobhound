@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# load <fingerprint> <workflows>: imports the credentials on stdin and <workflows>/*.json into n8n, publishes the
+# workflows and restarts n8n, in this folder's Compose project. bin/setup runs it on every
+# run. Only when the credentials, a workflow or n8n's secrets (N8N_SECRETS, their hash) changed since
+# the last load, whose hash <fingerprint> keeps: a restart fails the workflow runs in progress, and each tells Telegram.
+# A container recreated for another reason needs no load: n8n keeps its workflows, published, in Postgres.
+set -euo pipefail
+
+fingerprint=$1 workflows=$2
+n8n() { docker compose "$@"; }
+
+shopt -s nullglob
+files=("$workflows"/*.json)
+# Kept in a variable, never written: the credentials hold the secrets. Only their hash goes in <fingerprint>.
+credentials=$(cat)
+loaded=$({ printf '%s\n%s\n' "${N8N_SECRETS:?}" "$credentials"; cat /dev/null "${files[@]}"; } | sha256sum | cut -d' ' -f1)
+if [[ -s $fingerprint && $(<"$fingerprint") == "$loaded" ]]; then
+  exit 0
+fi
+
+printf '%s' "$credentials" | n8n run --rm -T --no-deps n8n import:credentials --input=/dev/stdin >/dev/null
+
+# The workflows as this repository has them: an import unpublishes one, so each is published again, and n8n restarts,
+# as the running one does not always take the published ones' schedules back (a reload once left approvals
+# unscheduled). An edit made in the editor is lost; export it here instead. n8n refuses to publish a workflow whose
+# Execute Workflow node calls an unpublished one, so the ones called, such as telegram, go first. A failed import
+# or publish stops the load with n8n's own output, before the fingerprint.
+if ((${#files[@]})); then
+  mapfile -t ids < <(jq -rs '[.[].nodes[] | select(.type == "n8n-nodes-base.executeWorkflow") | .parameters.workflowId
+    | .value? // .] as $called | sort_by(.id | IN($called[]) | not) | .[].id' "${files[@]}")
+  # shellcheck disable=SC2016
+  if ! n8n run --rm -T --no-deps -v "$(realpath "$workflows"):/workflows:ro" --entrypoint sh n8n -c '
+    out=$(n8n import:workflow --separate --input=/workflows 2>&1) || { echo "$out" >&2; exit 1; }
+    for id; do out=$(n8n publish:workflow --id="$id" 2>&1) || { echo "$out" >&2; exit 1; }; done' sh "${ids[@]}"; then
+    echo "load: importing or publishing the workflows failed, as n8n says above" >&2
+    exit 1
+  fi
+  # And n8n's own record that each is published: active, with the version it runs.
+  unpublished=$(n8n exec -T postgres psql -X -tA -v ON_ERROR_STOP=1 -U n8n -d n8n -v ids="${ids[*]}" <<'SQL'
+select name from workflow_entity where id = any(string_to_array(:'ids', ' '))
+  and not (active and "activeVersionId" is not null) order by name
+SQL
+  )
+  if [[ -n $unpublished ]]; then
+    echo "load: not published: $(xargs <<<"$unpublished")" >&2
+    exit 1
+  fi
+  n8n restart n8n >/dev/null
+  n8n up -d --wait n8n
+fi
+# Last, so a load that failed is tried again on the next run.
+echo "$loaded" >"$fingerprint"
+echo "load: loaded the credentials and ${#files[@]} workflows" >&2
