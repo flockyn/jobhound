@@ -144,11 +144,20 @@ const PREPARED_SCHEMA = {
   additionalProperties: false,
 };
 
-function prepareRequest(job, answers, prompt, today) {
+// The prepare call's body for the AI provider (AI_PROVIDER): anthropic, Claude's Messages API, the default; or
+// openai-compatible, the Chat Completions API that OpenAI, Gemini, OpenRouter, Groq, Ollama and others serve.
+function prepareRequest(job, answers, prompt, today, ai = {}) {
   const user = `Today: ${today}\n\n<answer_sheet>\n${answers}\n</answer_sheet>\n\n<job>\nTitle: ${job.title}\nCompany: ${job.company}\n` +
     `Apply by: ${job.route} (${job.route_target})\n\n${job.description}\n</job>`;
+  if (ai.provider === 'openai-compatible') {
+    return {
+      model: ai.model,
+      messages: [{ role: 'system', content: prompt }, { role: 'user', content: user }],
+      response_format: { type: 'json_schema', json_schema: { name: 'prepared', strict: true, schema: PREPARED_SCHEMA } },
+    };
+  }
   return {
-    model: 'claude-sonnet-5-5',
+    model: ai.model || 'claude-sonnet-5-5',
     max_tokens: 8000,
     fallbacks: 'default',
     output_config: { effort: 'medium', format: { type: 'json_schema', schema: PREPARED_SCHEMA } },
@@ -163,11 +172,24 @@ function readPrepared(res) {
     const e = res && res.error;
     return { failed: `prepare failed: ${clip((e && (e.description || e.message)) || JSON.stringify(e) || 'no answer', 200)}` };
   }
-  if (res.stop_reason === 'refusal') return { failed: 'prepare refused by the model' };
-  if (res.stop_reason === 'max_tokens') return { failed: 'prepare cut off at max_tokens' };
-  const text = (res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
-  let p;
-  try { p = JSON.parse(text); } catch (e) { return { failed: 'prepare answered no JSON' }; }
+  let text;
+  if (Array.isArray(res.choices)) {
+    // Chat Completions.
+    const choice = res.choices[0] || {};
+    const message = choice.message || {};
+    if (message.refusal) return { failed: 'prepare refused by the model' };
+    if (choice.finish_reason === 'length') return { failed: 'prepare cut off at the token limit' };
+    text = String(message.content || '');
+  } else {
+    if (res.stop_reason === 'refusal') return { failed: 'prepare refused by the model' };
+    if (res.stop_reason === 'max_tokens') return { failed: 'prepare cut off at max_tokens' };
+    text = (res.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  }
+  // The object alone, or, from a model that wraps it in a code fence or a sentence, its outermost braces.
+  const json = (s) => { try { return JSON.parse(s); } catch (e) { return undefined; } };
+  let p = json(text);
+  if (p === undefined) p = json(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  if (p === undefined) return { failed: 'prepare answered no JSON' };
   if (!p || typeof p.cover !== 'string' || !Array.isArray(p.answers) || !Array.isArray(p.uncovered)) {
     return { failed: 'prepare answered the wrong shape' };
   }

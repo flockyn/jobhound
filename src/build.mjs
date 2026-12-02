@@ -11,6 +11,7 @@ const prompt = readFileSync(repo + '/prompts/prepare.md', 'utf8').trim();
 const CRED = {
   postgres: { postgres: { id: 'jobsDb0000000001', name: 'jobs-db' } },
   anthropic: { anthropicApi: { id: 'anthropic0000001', name: 'anthropic' } },
+  openai: { openAiApi: { id: 'openai0000000001', name: 'openai' } },
   gmail: { gmailOAuth2: { id: 'gmail00000000001', name: 'gmail' } },
   telegramHook: { httpHeaderAuth: { id: 'telegramHook0001', name: 'telegram-webhook' } },
 };
@@ -152,9 +153,24 @@ const PROMPT = ${JSON.stringify(prompt)};
 const today = localDate(new Date(), $env.GENERIC_TIMEZONE || 'UTC');
 ${pick.trim()}
 return picked.map(({ job, sheet, pairedItem }) => ({
-  json: { job_id: job.id, sheet_sha: sha256(sheet), request: prepareRequest(job, sheet, PROMPT, today) },
+  json: { job_id: job.id, sheet_sha: sha256(sheet), request: prepareRequest(job, sheet, PROMPT, today, { provider: $env.AI_PROVIDER, model: $env.AI_PREPARE_MODEL }) },
   pairedItem,
 }));`);
+// The call, by AI_PROVIDER: Prepare to Claude's Messages API, Prepare (OpenAI-compatible) to AI_BASE_URL's Chat
+// Completions. Both go on to Read prepared, which reads either answer.
+const prepareCalls = () => [route('AI provider', 2, "$env.AI_PROVIDER === 'openai-compatible' ? 1 : 0"), prepareCall(), {
+  ...prepareCall(), name: 'Prepare (OpenAI-compatible)',
+  parameters: {
+    ...prepareCall().parameters,
+    url: "={{ $env.AI_BASE_URL.replace(/\\/+$/, '') }}/chat/completions", nodeCredentialType: 'openAiApi',
+    sendHeaders: false, headerParameters: undefined,
+  },
+  credentials: CRED.openai,
+}];
+const prepareEdges = [
+  ['Prepare jobs', 'AI provider'], ['AI provider', 'Prepare', 0], ['AI provider', 'Prepare (OpenAI-compatible)', 1],
+  ['Prepare', 'Read prepared'], ['Prepare (OpenAI-compatible)', 'Read prepared'],
+];
 const prepareCall = () => ({
   name: 'Prepare', type: 'n8n-nodes-base.httpRequest', typeVersion: 4.2,
   parameters: {
@@ -236,7 +252,7 @@ return digestStep(rows, sha256($('Answer sheet text').first().json.data)).map((j
   prepareJobs(`
 const sheet = $('Answer sheet text').first().json.data;
 const picked = $input.all().map((item, i) => ({ job: item.json.job, sheet, pairedItem: i }));`),
-  prepareCall(),
+  ...prepareCalls(),
   readPreparedCode(),
   sql('Store prepared', `
 update jobs.jobs set prepared = coalesce($2::jsonb, prepared),
@@ -307,8 +323,7 @@ return [{ json: { chat_id: d.chat_id, text: noBatchText(d), keyboard: null }, pa
   ['Next step', 'Prepare jobs', 0],
   ['Next step', 'Open batch', 1],
   ['Next step', 'No batch counts', 2],
-  ['Prepare jobs', 'Prepare'],
-  ['Prepare', 'Read prepared'],
+  ...prepareEdges,
   ['Read prepared', 'Store prepared'],
   ['Store prepared', 'Tally'],
   ['Tally', 'Candidates'],
@@ -425,7 +440,7 @@ $input.all().forEach((item, i) => {
   const ticked = d.jobs.filter((j) => d.selected.includes(j.n));
   for (const job of stalePrepared(ticked, sha256(item.json.data))) picked.push({ job, sheet: item.json.data, pairedItem: i });
 });`),
-  prepareCall(),
+  ...prepareCalls(),
   readPreparedCode(),
   storePreparedApply(),
   // Every ticked job, prepared now or by digest: Load ticked sits below Read answer sheet, so in execution
@@ -679,8 +694,7 @@ return [...last.values()].map((i) => {
   ['Batch outcome', 'Apply report'],
   ['Read answer sheet', 'Answer sheet text'],
   ['Answer sheet text', 'Prepare jobs'],
-  ['Prepare jobs', 'Prepare'],
-  ['Prepare', 'Read prepared'],
+  ...prepareEdges,
   ['Read prepared', 'Store prepared'],
   ['Load ticked', 'Check prepared'],
   ['Check prepared', 'Save outcome'],

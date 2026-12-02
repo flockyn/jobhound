@@ -65,8 +65,16 @@ services:
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
       TELEGRAM_WEBHOOK_PATH: ${TELEGRAM_WEBHOOK_PATH:?}
+      # The AI (bin/setup fills in the defaults): no key here, only in the credentials anthropic and openai.
+      AI_PROVIDER: ${AI_PROVIDER:-anthropic}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_SCORE_MODEL: ${AI_SCORE_MODEL:-claude-haiku-5-5}
+      AI_PREPARE_MODEL: ${AI_PREPARE_MODEL:-claude-sonnet-5-5}
       NODE_OPTIONS: --max-old-space-size=768
     secrets: [db_password, encryption_key]
+    # So AI_BASE_URL can reach a model server on this machine, such as Ollama, at host.docker.internal.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     # On this machine only: put a reverse proxy or tunnel with HTTPS in front, at N8N_BASE_URL.
     ports:
       - "${N8N_LISTEN:-127.0.0.1:5678}:5678"

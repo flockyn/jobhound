@@ -16,9 +16,24 @@ while IFS= read -r line || [[ -n $line ]]; do
   export "$key=$value"
 done <.env
 for key in N8N_BASE_URL N8N_ENCRYPTION_KEY POSTGRES_PASSWORD N8N_OWNER_EMAIL N8N_OWNER_PASSWORD \
-  ANTHROPIC_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_WEBHOOK_PATH TELEGRAM_WEBHOOK_SECRET; do
+  TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_WEBHOOK_PATH TELEGRAM_WEBHOOK_SECRET; do
   [[ -n ${!key:-} ]] || { echo "setup: .env has no $key" >&2; exit 1; }
 done
+# The AI: Claude by default, or any server of the Chat Completions API. Its models and address reach n8n's
+# environment (docker-compose.yaml), its key only its credential.
+export AI_PROVIDER=${AI_PROVIDER:-anthropic}
+case $AI_PROVIDER in
+anthropic)
+  [[ -n ${ANTHROPIC_API_KEY:-} ]] || { echo "setup: .env has no ANTHROPIC_API_KEY" >&2; exit 1; }
+  export AI_SCORE_MODEL=${AI_SCORE_MODEL:-claude-haiku-5-5} AI_PREPARE_MODEL=${AI_PREPARE_MODEL:-claude-sonnet-5-5}
+  ;;
+openai-compatible)
+  for key in AI_BASE_URL AI_SCORE_MODEL AI_PREPARE_MODEL; do
+    [[ -n ${!key:-} ]] || { echo "setup: AI_PROVIDER is openai-compatible, and .env has no $key" >&2; exit 1; }
+  done
+  ;;
+*) echo "setup: AI_PROVIDER is $AI_PROVIDER, want anthropic or openai-compatible" >&2; exit 1 ;;
+esac
 [[ $TELEGRAM_CHAT_ID =~ ^-?[0-9]+$ ]] || { echo "setup: TELEGRAM_CHAT_ID is not a chat id" >&2; exit 1; }
 # Telegram takes only these letters in a secret_token; long enough not to be guessed.
 for key in TELEGRAM_WEBHOOK_PATH TELEGRAM_WEBHOOK_SECRET; do
@@ -98,7 +113,10 @@ fi
 jq -n --argjson gmail "$gmail" '[
   {id: "jobsDb0000000001", name: "jobs-db", type: "postgres",
     data: {host: "postgres", port: 5432, database: "n8n", user: "n8n", password: env.POSTGRES_PASSWORD, ssl: "disable"}},
-  {id: "anthropic0000001", name: "anthropic", type: "anthropicApi", data: {apiKey: env.ANTHROPIC_API_KEY}},
+  # Both, whichever AI_PROVIDER is, as the workflows name both; the one not in use holds a stand-in.
+  {id: "anthropic0000001", name: "anthropic", type: "anthropicApi", data: {apiKey: (env.ANTHROPIC_API_KEY // "unused")}},
+  {id: "openai0000000001", name: "openai", type: "openAiApi",
+    data: {apiKey: ((env.AI_API_KEY // "") | if . == "" then "none" else . end), url: (env.AI_BASE_URL // "https://api.openai.com/v1")}},
   {id: "telegram00000001", name: "telegram", type: "telegramApi",
     data: {accessToken: env.TELEGRAM_BOT_TOKEN, baseUrl: "https://api.telegram.org"}},
   {id: "telegramHook0001", name: "telegram-webhook", type: "httpHeaderAuth",

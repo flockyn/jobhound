@@ -21,7 +21,7 @@ declare -A ids=(
   [collect-wwr]=collectWwr000001 [process-jobs]=processJobs00001 [errors]=errors0000000001
   [digest]=digest0000000001 [approvals]=approvals0000001 [telegram]=telegramCall0001
 )
-credentials='{"jobsDb0000000001": "jobs-db", "anthropic0000001": "anthropic", "telegram00000001": "telegram",
+credentials='{"jobsDb0000000001": "jobs-db", "anthropic0000001": "anthropic", "openai0000000001": "openai", "telegram00000001": "telegram",
   "telegramHook0001": "telegram-webhook", "gmail00000000001": "gmail"}'
 # What a secret looks like when an export carries one: Claude API keys, a bot token, Google's client secrets and
 # tokens, private keys.
