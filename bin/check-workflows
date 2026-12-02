@@ -509,6 +509,17 @@ EOF2
   )
 fi
 
+# ---------------------------------------------------------------- scoring against the owner's profile
+# process-jobs scores each job against the profile setting (files/profile.md, which bin/setup writes there): every
+# Score chain's prompt takes it from the claimed job, and the claim reads it from jobs.settings.
+if [[ -f $dir/process-jobs.json ]]; then
+  jq -e '[.nodes[] | select(.type == "@n8n/n8n-nodes-langchain.chainLlm") | .parameters.messages.messageValues[0].message]
+    | length > 0 and all(startswith("=") and contains("{{ $json.profile }}"))' "$dir/process-jobs.json" >/dev/null ||
+    fail "$dir/process-jobs.json" "a Score prompt does not take the candidate from the profile setting"
+  jq -e '.nodes[] | select(.name == "Claim unscored jobs") | .parameters.query | test("key = .profile.")' "$dir/process-jobs.json" >/dev/null ||
+    fail "$dir/process-jobs.json" "Claim unscored jobs does not read the profile setting"
+fi
+
 if ((failures)); then
   echo "$failures failed"
   exit 1
