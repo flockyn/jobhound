@@ -43,7 +43,7 @@ for file in migrations/*.sql; do
 done
 
 # The settings follow .env on every run.
-settings=(threshold "${THRESHOLD:-70}" chat_id "$TELEGRAM_CHAT_ID"
+settings=(threshold "${THRESHOLD:-70}" chat_id "$TELEGRAM_CHAT_ID" timezone "${TIMEZONE:-UTC}"
   himalayas_terms "${HIMALAYAS_TERMS:-}")
 args=() values=()
 for ((i = 0; i < ${#settings[@]}; i += 2)); do
@@ -56,7 +56,7 @@ insert into jobs.settings (key, value) values $(IFS=,; echo "${values[*]}")
 SQL
 
 N8N_SECRETS=$(printf '%s\n' "$N8N_ENCRYPTION_KEY" "$POSTGRES_PASSWORD" "$TELEGRAM_BOT_TOKEN" "$TELEGRAM_WEBHOOK_PATH" \
-  "$N8N_BASE_URL" | sha256sum | cut -d' ' -f1)
+  "$N8N_BASE_URL" "${TIMEZONE:-UTC}" | sha256sum | cut -d' ' -f1)
 export N8N_SECRETS
 n8n up -d --wait --quiet-pull n8n
 

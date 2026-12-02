@@ -252,10 +252,13 @@ function telegramNext(res, tries, method) {
   return { error: clip(`Telegram ${method}: ${why}${retry ? `, after ${tries + 1} tries` : ''}`, 500) };
 }
 
-// Today in UTC, as the prepare prompt's overlap arithmetic needs it.
-function utcDate(now) {
-  const day = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][now.getUTCDay()];
-  return `${now.toISOString().slice(0, 10)} (${day})`;
+// Today in the owner's time zone (an IANA name, such as Europe/Berlin), as the prepare prompt's overlap
+// arithmetic needs it.
+function localDate(now, timeZone) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long',
+  }).formatToParts(now).map((p) => [p.type, p.value]));
+  return `${parts.year}-${parts.month}-${parts.day} (${parts.weekday})`;
 }
 
 // SHA-256 of a string's UTF-8 bytes, hex: which answer sheet a job was prepared from. The Code node's
@@ -485,5 +488,5 @@ function applyReport(digestId, jobs) {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { telegramNext, esc, clip, replyMarkup, digestText, digestKeyboard, parseCallback, readTaps, statusText, prepareRequest, readPrepared, checkPrepared, stalePrepared, planDigest, digestStep, noBatchText, uncoveredReason, utcDate, sha256, fillTemplate, dropSubjectHtml, buildMime, codePieces, pack, fillMessages, fillKeyboard, applyReport, PREPARED_SCHEMA };
+  module.exports = { telegramNext, esc, clip, replyMarkup, digestText, digestKeyboard, parseCallback, readTaps, statusText, prepareRequest, readPrepared, checkPrepared, stalePrepared, planDigest, digestStep, noBatchText, uncoveredReason, localDate, sha256, fillTemplate, dropSubjectHtml, buildMime, codePieces, pack, fillMessages, fillKeyboard, applyReport, PREPARED_SCHEMA };
 }

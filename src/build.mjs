@@ -60,7 +60,7 @@ function workflow(id, name, nodes, edges) {
   });
   return {
     id, name, active: false, nodes, connections, pinData: {},
-    settings: { executionOrder: 'v1', errorWorkflow: 'errors0000000001', timezone: 'UTC' },
+    settings: { executionOrder: 'v1', errorWorkflow: 'errors0000000001' },
     tags: [],
   };
 }
@@ -149,7 +149,7 @@ const answerSheet = () => [
 // pick: JS that sets picked = [{ job, sheet, pairedItem }], the jobs to prepare and the sheet's text.
 const prepareJobs = (pick) => code('Prepare jobs', `
 const PROMPT = ${JSON.stringify(prompt)};
-const today = utcDate(new Date());
+const today = localDate(new Date(), $env.GENERIC_TIMEZONE || 'UTC');
 ${pick.trim()}
 return picked.map(({ job, sheet, pairedItem }) => ({
   json: { job_id: job.id, sheet_sha: sha256(sheet), request: prepareRequest(job, sheet, PROMPT, today) },
@@ -591,9 +591,9 @@ return $input.all().map((item, i) => {
 
   // /status
   sql('Status counts', `
--- This week: since Monday 00:00 UTC, by when a job reached its status.
+-- This week: since Monday 00:00 in the owner's time zone (setting timezone), by when a job reached its status.
 with s as (select value::int as threshold from jobs.settings where key = 'threshold'),
-w as (select date_trunc('week', now() at time zone 'UTC') at time zone 'UTC' as since),
+w as (select date_trunc('week', now() at time zone (select value from jobs.settings where key = 'timezone')) at time zone (select value from jobs.settings where key = 'timezone') as since),
 b as (
   select case
       when j.status = 'new' and j.score is null then 'unscored'
@@ -613,7 +613,7 @@ select (select threshold from s) as threshold,
      from (select bucket, count(*) filter (where this_week) as week, count(*) as total from b group by bucket) x) as counts,
   (select coalesce(json_agg(json_build_object('digest_id', digest_id, 'n', digest_number, 'title', title, 'company', company,
      'link', route_target) order by digest_id, digest_number), '[]') from jobs.jobs where status = 'approved') as to_fill,
-  (select coalesce(json_agg(json_build_object('digest_id', d.id, 'sent', to_char(d.sent_at at time zone 'UTC', 'Dy DD Mon HH24:MI'),
+  (select coalesce(json_agg(json_build_object('digest_id', d.id, 'sent', to_char(d.sent_at at time zone (select value from jobs.settings where key = 'timezone'), 'Dy DD Mon HH24:MI'),
      'ticked', cardinality(d.selected), 'jobs', (select count(*) from jobs.jobs where digest_id = d.id)) order by d.id), '[]')
      from jobs.digests d where d.closed_at is null and d.message_id is not null) as open`),
   code('Status reply', `

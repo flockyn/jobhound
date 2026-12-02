@@ -45,9 +45,9 @@ services:
       # The two secrets n8n itself needs, as files: workflow expressions can read the environment (below), not these.
       DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/db_password
       N8N_ENCRYPTION_KEY_FILE: /run/secrets/encryption_key
-      # The schedules run in UTC: the batches go out at 09:00, 13:00 and 16:00 UTC.
-      GENERIC_TIMEZONE: UTC
-      TZ: UTC
+      # The schedules' time zone: the batches go out at 09:00, 13:00 and 16:00 there.
+      GENERIC_TIMEZONE: ${TIMEZONE:-UTC}
+      TZ: ${TIMEZONE:-UTC}
       # The public HTTPS address n8n is reached at: Telegram's webhook and Gmail's OAuth redirect are built from it.
       N8N_EDITOR_BASE_URL: ${N8N_BASE_URL:?set N8N_BASE_URL in .env}
       WEBHOOK_URL: ${N8N_BASE_URL}
