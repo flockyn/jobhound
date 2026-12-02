@@ -13,5 +13,5 @@ check: test
 	bin/check-workflows
 	N8N_BASE_URL=https://x TELEGRAM_BOT_TOKEN=x TELEGRAM_WEBHOOK_PATH=x POSTGRES_PASSWORD=x N8N_ENCRYPTION_KEY=x \
 		docker compose config -q
-	if command -v shellcheck >/dev/null; then shellcheck bin/setup bin/load bin/check-workflows; \
-	else docker run --rm -v "$$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable bin/setup bin/load bin/check-workflows; fi
+	if command -v shellcheck >/dev/null; then shellcheck bin/setup bin/load bin/check-workflows .github/scripts/commit-file; \
+	else docker run --rm -v "$$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable bin/setup bin/load bin/check-workflows .github/scripts/commit-file; fi
