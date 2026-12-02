@@ -425,6 +425,90 @@ for built in "$dir"/digest.json "$dir"/approvals.json; do
   grep -q 'GENERIC_TIMEZONE' "$built" || fail "$built" "dates the prepare call in no time zone of the owner's"
 done
 
+# ---------------------------------------------------------------- collectors read their settings
+# Each collector fetches what jobs.settings asks for (sources, terms, categories, country) and keeps only jobs open
+# to the owner (location_pattern, country). Runs each one's fetch and filter code, as exported, with stand-ins for
+# n8n's $, $input and HTTP.
+if compgen -G "$dir/collect-*.json" >/dev/null; then
+  while IFS= read -r line; do
+    [[ -z $line ]] || fail "$dir/collect-*.json" "$line"
+  done < <(run_node "$dir/collect-remotive.json" <<'EOF2' 2>&1
+const fs = require('fs');
+const path = require('path');
+const dir = path.dirname(process.argv[2]);
+const problems = [];
+const want = (ok, what) => { if (!ok) problems.push(what); };
+const Async = Object.getPrototypeOf(async function () {}).constructor;
+const load = (name) => {
+  const file = path.join(dir, `${name}.json`);
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+};
+// The Code node that feeds Normalise and filter, and Normalise and filter itself.
+const nodes = (wf) => {
+  const fetchName = Object.entries(wf.connections).find(([, c]) => (c.main || []).flat().some((e) => e.node === 'Normalise and filter'))[0];
+  return { fetch: wf.nodes.find((n) => n.name === fetchName), normalise: wf.nodes.find((n) => n.name === 'Normalise and filter') };
+};
+const ctx = (settings, items = []) => ({
+  $: () => ({ first: () => ({ json: { settings } }), all: () => [{ json: { settings } }] }),
+  $input: { first: () => ({ json: { settings, value: settings.himalayas_terms || '', ids: [] } }), all: () => items.map((json) => ({ json })) },
+});
+const fetched = async (name, settings, answer) => {
+  const { fetch } = nodes(load(name));
+  const urls = [];
+  const helpers = { httpRequest: async ({ url }) => { urls.push(url); return answer(url); } };
+  const { $, $input } = ctx(settings);
+  try {
+    await new Async('$', '$input', fetch.parameters.jsCode).call({ helpers }, $, $input);
+  } catch (e) {
+    problems.push(`${name}: fetch with ${JSON.stringify(settings)} failed: ${e.message}`);
+  }
+  return urls;
+};
+const kept = (name, settings, items) => {
+  const { normalise } = nodes(load(name));
+  const { $, $input } = ctx(settings, items);
+  try {
+    const out = new Function('$', '$input', normalise.parameters.jsCode)($, $input);
+    return out.length ? out[0].json.rows.map((r) => r.title) : [];
+  } catch (e) {
+    problems.push(`${name}: filter with ${JSON.stringify(settings)} failed: ${e.message}`);
+    return [];
+  }
+};
+const now = new Date();
+(async () => {
+  // Fetching.
+  const remotive = await fetched('collect-remotive', { sources: 'remotive', remotive_categories: 'design,writing' }, () => ({ jobs: [] }));
+  want(remotive.some((u) => u.includes('category=design')) && remotive.some((u) => u.includes('category=writing')) && !remotive.some((u) => u.includes('software-dev')),
+    `collect-remotive fetches ${JSON.stringify(remotive)}, want the categories design and writing`);
+  const wwr = await fetched('collect-wwr', { sources: 'wwr', wwr_categories: 'design' }, () => '');
+  want(wwr.length === 1 && wwr[0].endsWith('/categories/remote-design-jobs.rss'), `collect-wwr fetches ${JSON.stringify(wwr)}, want the design feed alone`);
+  const himalayas = await fetched('collect-himalayas', { sources: 'himalayas', himalayas_terms: 'ux designer', country_code: 'DE' }, () => ({ jobs: [] }));
+  want(himalayas.length > 0 && himalayas.every((u) => u.includes('q=ux%20designer') && u.includes('country=DE')),
+    `collect-himalayas fetches ${JSON.stringify(himalayas)}, want the term "ux designer" in country DE`);
+  for (const name of ['collect-remotive', 'collect-wwr', 'collect-himalayas', 'collect-hn']) {
+    const urls = await fetched(name, { sources: 'none-of-these' }, (u) => (u.includes('/user/') ? { submitted: [] } : { jobs: [] }));
+    want(urls.length === 0, `${name} fetches ${urls.length} URLs when the sources setting leaves it out, want none`);
+  }
+  // Filtering by where a job is open to.
+  const remotiveJob = (title, where) => ({ title, company_name: 'C', url: `https://r.test/${title}`, candidate_required_location: where,
+    publication_date: now.toISOString(), description: '<p>x</p>' });
+  const r = kept('collect-remotive', { location_pattern: 'europe|emea' }, [remotiveJob('eu', 'Europe'), remotiveJob('ww', 'Worldwide'), remotiveJob('us', 'USA')]);
+  want(JSON.stringify(r) === '["eu"]', `collect-remotive keeps ${JSON.stringify(r)} for the pattern europe|emea, want ["eu"]`);
+  const wwrJob = (title, region, country) => ({ title: `C: ${title}`, link: `https://w.test/${title}`, guid: title, region, country,
+    pubDate: now.toUTCString(), description: 'x' });
+  const w = kept('collect-wwr', { location_pattern: 'nowhere', country: 'Germany' }, [wwrJob('de', 'Europe Only', 'Germany, France'), wwrJob('ww', 'Anywhere in the World', '')]);
+  want(w.length === 1 && w[0].endsWith('de'), `collect-wwr keeps ${JSON.stringify(w)} for the country Germany, want the German job alone`);
+  const himalayasJob = (title, countries) => ({ title, guid: `https://h.test/${title}`, companyName: 'C', pubDate: Math.floor(now / 1000),
+    locationRestrictions: countries, timezoneRestrictions: [], description: 'x' });
+  const h = kept('collect-himalayas', { country: 'Germany' }, [himalayasJob('de', ['Germany']), himalayasJob('fr', ['France']), himalayasJob('ww', [])]);
+  want(JSON.stringify(h) === '["de","ww"]', `collect-himalayas keeps ${JSON.stringify(h)} for the country Germany, want ["de","ww"]`);
+  for (const p of problems) console.log(p);
+})();
+EOF2
+  )
+fi
+
 if ((failures)); then
   echo "$failures failed"
   exit 1
