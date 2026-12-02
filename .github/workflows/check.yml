@@ -1,0 +1,29 @@
+name: Check
+
+on:
+  push:
+    branches: [main, "*.x"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The built workflows must match their sources.
+      - name: Build is up to date
+        run: |
+          make build
+          git diff --exit-code -- workflows || { echo "::error::Run make build and commit the built workflows"; exit 1; }
+      # Tests, workflow checks, the Compose file and the scripts. The runner has jq, ShellCheck and Docker.
+      - run: make check
