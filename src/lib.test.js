@@ -243,9 +243,10 @@ test('sha256 of the answer sheet, as Node computes it', () => {
   }
 });
 
-test("today's date in UTC, for the overlap arithmetic", () => {
-  assert.strictEqual(L.utcDate(new Date('2026-11-18T23:59:00Z')), '2026-11-18 (Wednesday)');
-  assert.strictEqual(L.utcDate(new Date('2026-11-19T00:00:00Z')), '2026-11-19 (Thursday)');
+test("today's date in the owner's time zone, for the overlap arithmetic", () => {
+  assert.strictEqual(L.localDate(new Date('2026-11-18T14:59:00Z'), 'Asia/Tokyo'), '2026-11-18 (Wednesday)');
+  assert.strictEqual(L.localDate(new Date('2026-11-18T15:00:00Z'), 'Asia/Tokyo'), '2026-11-19 (Thursday)');
+  assert.strictEqual(L.localDate(new Date('2026-11-18T17:00:00Z'), 'America/New_York'), '2026-11-18 (Wednesday)');
 });
 
 test('which ticked jobs to prepare again: none, or another sheet', () => {

@@ -412,6 +412,19 @@ for (const p of problems) console.log(p);
 EOF
 )
 
+# ---------------------------------------------------------------- the owner's time zone
+# No workflow fixes a time zone: the schedules follow n8n's GENERIC_TIMEZONE (TIMEZONE in .env), the SQL reads the
+# timezone setting, and the prepare call dates itself in GENERIC_TIMEZONE.
+for file in "$dir"/*.json; do
+  tz=$(jq -r '.settings.timezone // empty' "$file")
+  [[ -z $tz ]] || fail "$file" "fixes the time zone $tz in its settings"
+  if grep -qE "at time zone '[A-Za-z_/+-]+'" "$file"; then fail "$file" "fixes a time zone in its SQL"; fi
+done
+for built in "$dir"/digest.json "$dir"/approvals.json; do
+  [[ -f $built ]] || continue
+  grep -q 'GENERIC_TIMEZONE' "$built" || fail "$built" "dates the prepare call in no time zone of the owner's"
+done
+
 if ((failures)); then
   echo "$failures failed"
   exit 1
