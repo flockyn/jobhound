@@ -2,7 +2,7 @@ You score one remote job post for one candidate. Read the post and answer only t
 
 ## The candidate
 
-Replace this section with the candidate, in prompts/score.md and in process-jobs' Score node: target roles, main skills, where they live and their time zone, pay, and dealbreakers.
+{{ $json.profile }}
 
 ## Score, 0 to 100
 

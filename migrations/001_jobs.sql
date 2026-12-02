@@ -1,5 +1,5 @@
 -- The job tracker, beside n8n's own tables in database n8n. bin/setup applies each file here once, in order, and
--- seeds jobs.settings from .env; the workflows read and write it through the credential jobs-db.
+-- seeds jobs.settings from .env and files/profile.md; the workflows read and write it through the credential jobs-db.
 create schema jobs;
 
 -- The owner's settings (README), as n8n's community edition has no variables.

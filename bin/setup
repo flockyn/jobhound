@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # setup: starts jobhound from .env and files/, and is safe to rerun after any change. Applies each of migrations/*.sql
-# once, seeds jobs.settings from .env, makes n8n's owner login once, loads the credentials and
+# once, seeds jobs.settings from .env and files/profile.md, makes n8n's owner login once, loads the credentials and
 # workflows/*.json with bin/load when they changed, and points Telegram's webhook at approvals.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 [[ -s .env ]] || { echo "setup: .env is missing: copy .env.example and fill it in" >&2; exit 1; }
+[[ -s files/profile.md ]] || { echo "setup: files/profile.md is missing: copy examples/profile.md and fill it in" >&2; exit 1; }
 [[ -s files/answers.md ]] || echo "setup: files/answers.md is missing: no application can be prepared until it exists" >&2
 # KEY=VALUE lines, read as written (a pattern's | and \ included), not run as shell; quotes around a value go.
 while IFS= read -r line || [[ -n $line ]]; do
@@ -42,12 +43,12 @@ for file in migrations/*.sql; do
   fi
 done
 
-# The settings follow .env on every run.
+# The settings follow .env and files/profile.md on every run.
 settings=(threshold "${THRESHOLD:-70}" chat_id "$TELEGRAM_CHAT_ID" timezone "${TIMEZONE:-UTC}"
   sources "${SOURCES:-himalayas,remotive,wwr,hn}" himalayas_terms "${HIMALAYAS_TERMS:-}"
   remotive_categories "${REMOTIVE_CATEGORIES:-software-dev}" wwr_categories "${WWR_CATEGORIES:-back-end-programming,full-stack-programming}"
   country "${COUNTRY:-}" country_code "${COUNTRY_CODE:-}" utc_offset "${UTC_OFFSET:-}"
-  location_pattern "${LOCATION_PATTERN:-worldwide|anywhere|global}")
+  location_pattern "${LOCATION_PATTERN:-worldwide|anywhere|global}" profile "$(<files/profile.md)")
 args=() values=()
 for ((i = 0; i < ${#settings[@]}; i += 2)); do
   args+=(-v "k$i=${settings[i]}" -v "v$i=${settings[i + 1]}")
