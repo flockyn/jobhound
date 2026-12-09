@@ -46,7 +46,7 @@ jobs:
           [[ ${VERSION%%.*} == "${BRANCH%%.*}" ]] || { echo "::error::Version $VERSION does not belong to branch $BRANCH"; exit 1; }
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then echo "::error::v$VERSION is already released"; exit 1; fi
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
